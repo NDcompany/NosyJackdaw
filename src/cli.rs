@@ -11,6 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
+use crate::analyze::study::{is_kebab_id, run_study, Study, StudyStage};
+use crate::analyze::{AnalyzeOptions, Analyzer};
 use crate::dns::lookup::{Limiter, LimiterOptions};
 use crate::dns::run::{run_dns, DEFAULT_CHUNK_SIZE};
 use crate::dns::HickoryBackend;
@@ -69,6 +71,12 @@ pub enum Commands {
         /// TLS subcommand to run.
         #[command(subcommand)]
         command: TlsCommands,
+    },
+    /// Run DuckDB studies and queries over collected datasets.
+    Analyze {
+        /// Analyze subcommand to run.
+        #[command(subcommand)]
+        command: AnalyzeCommands,
     },
 }
 
@@ -220,6 +228,44 @@ pub enum TlsCommands {
     },
 }
 
+/// Subcommands under `nosyjackdaw analyze`.
+#[derive(Debug, Subcommand)]
+pub enum AnalyzeCommands {
+    /// Run all queries in a study TOML file and write CSV outputs.
+    Run {
+        /// Path to the study TOML file.
+        #[arg(value_name = "STUDY")]
+        study: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Directory where query CSV files are written.
+        #[arg(long, value_name = "DIR")]
+        out_dir: PathBuf,
+        /// DuckDB memory limit (for example, 1GB or 256MB).
+        #[arg(long, default_value = "1GB", value_name = "SIZE")]
+        memory_limit: String,
+        /// Number of DuckDB worker threads.
+        #[arg(long, default_value_t = 2, value_name = "N")]
+        threads: usize,
+    },
+    /// Run a single read-only SQL query over named datasets.
+    Query {
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Dataset binding in NAME=JOB/STAGE form (repeatable).
+        #[arg(long = "dataset", value_name = "NAME=JOB/STAGE")]
+        datasets: Vec<String>,
+        /// SQL query to execute.
+        #[arg(long, value_name = "SQL")]
+        sql: String,
+        /// Maximum number of rows to print.
+        #[arg(long, default_value_t = 100, value_name = "N")]
+        max_rows: usize,
+    },
+}
+
 /// Execute the parsed CLI command and return the process exit code.
 pub fn run(cli: Cli) -> ExitCode {
     match cli.command {
@@ -278,6 +324,21 @@ pub fn run(cli: Cli) -> ExitCode {
                 qps,
                 port,
             } => tls_run(&job, &data_dir, concurrency, qps, port),
+        },
+        Commands::Analyze { command } => match command {
+            AnalyzeCommands::Run {
+                study,
+                data_dir,
+                out_dir,
+                memory_limit,
+                threads,
+            } => analyze_run(&study, &data_dir, &out_dir, memory_limit, threads),
+            AnalyzeCommands::Query {
+                data_dir,
+                datasets,
+                sql,
+                max_rows,
+            } => analyze_query(&data_dir, &datasets, &sql, max_rows),
         },
     }
 }
@@ -754,4 +815,123 @@ fn tls_run(job_path: &Path, data_dir: &Path, concurrency: usize, qps: u32, port:
             ExitCode::FAILURE
         }
     }
+}
+
+fn analyze_run(
+    study_path: &Path,
+    data_dir: &Path,
+    out_dir: &Path,
+    memory_limit: String,
+    threads: usize,
+) -> ExitCode {
+    let study = match Study::load(study_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: {}: {err}", study_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let study_dir = study_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let opts = AnalyzeOptions {
+        memory_limit,
+        threads,
+        temp_dir: None,
+    };
+
+    match run_study(&study, study_dir, data_dir, out_dir, opts) {
+        Ok(summaries) => {
+            for summary in summaries {
+                println!("{}: {} rows", summary.name, summary.rows);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn parse_dataset_spec(spec: &str) -> Result<(&str, &str, StudyStage), String> {
+    let Some((name, target)) = spec.split_once('=') else {
+        return Err(format!(
+            "invalid --dataset '{spec}': expected NAME=JOB/STAGE"
+        ));
+    };
+    let Some((job, stage_str)) = target.split_once('/') else {
+        return Err(format!(
+            "invalid --dataset '{spec}': expected NAME=JOB/STAGE"
+        ));
+    };
+    if !is_kebab_id(job) {
+        return Err(format!("invalid job id '{job}' in --dataset '{spec}'"));
+    }
+    let Some(stage) = StudyStage::parse(stage_str) else {
+        return Err(format!(
+            "invalid stage '{stage_str}' in --dataset '{spec}': expected frame, dns, tls, or crawl"
+        ));
+    };
+    Ok((name, job, stage))
+}
+
+fn analyze_query(data_dir: &Path, datasets: &[String], sql: &str, max_rows: usize) -> ExitCode {
+    let mut parsed = Vec::with_capacity(datasets.len());
+    for spec in datasets {
+        match parse_dataset_spec(spec) {
+            Ok(item) => parsed.push(item),
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let opts = AnalyzeOptions {
+        temp_dir: Some(data_dir.join("duckdb-spill")),
+        ..AnalyzeOptions::default()
+    };
+    let analyzer = match Analyzer::open(opts) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    for (name, job, stage) in parsed {
+        let ds_dir = data_dir.join(job).join(stage.as_str());
+        if let Err(err) = analyzer.register(name, &ds_dir) {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    if let Err(err) = analyzer.lock_down() {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let table = match analyzer.query(sql, max_rows) {
+        Ok(t) => t,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if !table.columns.is_empty() {
+        println!("{}", table.columns.join("\t"));
+    }
+    for row in &table.rows {
+        println!("{}", row.join("\t"));
+    }
+    if table.truncated {
+        eprintln!("truncated at {} rows", table.rows.len());
+    }
+
+    ExitCode::SUCCESS
 }
