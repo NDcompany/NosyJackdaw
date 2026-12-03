@@ -25,6 +25,7 @@ arrow-schema = "60"
 sha2 = "0.10"
 flate2 = "1"
 serde_json = "1"
+csv = "1"
 rayon = "1"
 regex = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "rt", "macros", "sync", "time", "net", "io-util"] }

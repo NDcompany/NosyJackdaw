@@ -24,6 +24,8 @@ use crate::queue::sched::{load_state_file, Limits, Scheduler};
 use crate::queue::thermal::SysfsThermal;
 use crate::queue::units::{job_service, queue_service};
 use crate::queue::ProcessRunner;
+use crate::report::build_report;
+use crate::report::spec::ReportSpec;
 use crate::tls::{run_tls, RustlsBackend, TlsRunOptions};
 
 /// NosyJackdaw research engine CLI.
@@ -77,6 +79,12 @@ pub enum Commands {
         /// Analyze subcommand to run.
         #[command(subcommand)]
         command: AnalyzeCommands,
+    },
+    /// Build HTML, SVG, CSV, and text reports from study outputs.
+    Report {
+        /// Report subcommand to run.
+        #[command(subcommand)]
+        command: ReportCommands,
     },
 }
 
@@ -266,6 +274,23 @@ pub enum AnalyzeCommands {
     },
 }
 
+/// Subcommands under `nosyjackdaw report`.
+#[derive(Debug, Subcommand)]
+pub enum ReportCommands {
+    /// Build HTML, CSV, and summary outputs from a report TOML file.
+    Build {
+        /// Path to the report TOML file.
+        #[arg(value_name = "REPORT")]
+        report: PathBuf,
+        /// Directory containing analysis CSV files.
+        #[arg(long, value_name = "DIR")]
+        analysis_dir: PathBuf,
+        /// Directory where report outputs are written.
+        #[arg(long, value_name = "DIR")]
+        out_dir: PathBuf,
+    },
+}
+
 /// Execute the parsed CLI command and return the process exit code.
 pub fn run(cli: Cli) -> ExitCode {
     match cli.command {
@@ -339,6 +364,13 @@ pub fn run(cli: Cli) -> ExitCode {
                 sql,
                 max_rows,
             } => analyze_query(&data_dir, &datasets, &sql, max_rows),
+        },
+        Commands::Report { command } => match command {
+            ReportCommands::Build {
+                report,
+                analysis_dir,
+                out_dir,
+            } => report_build(&report, &analysis_dir, &out_dir),
         },
     }
 }
@@ -934,4 +966,27 @@ fn analyze_query(data_dir: &Path, datasets: &[String], sql: &str, max_rows: usiz
     }
 
     ExitCode::SUCCESS
+}
+
+fn report_build(report_path: &Path, analysis_dir: &Path, out_dir: &Path) -> ExitCode {
+    let spec = match ReportSpec::load(report_path) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: {}: {err}", report_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match build_report(&spec, analysis_dir, out_dir) {
+        Ok(summary) => {
+            for file in summary.files {
+                println!("{}", out_dir.join(file).display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

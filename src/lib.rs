@@ -7,5 +7,6 @@ pub mod frame;
 pub mod job;
 pub mod net;
 pub mod queue;
+pub mod report;
 pub mod store;
 pub mod tls;
