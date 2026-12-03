@@ -1,0 +1,882 @@
+//! Deterministic job scheduler with resource and thermal limits.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::job::{Job, ResourceClass, ScheduleEvery};
+use crate::queue::thermal::Thermal;
+use crate::queue::{QueueError, RunId, Runner};
+
+const SECS_PER_DAY: u64 = 86_400;
+const STATE_FILE_NAME: &str = "queue-state.json";
+
+/// Machine-safety limits enforced by [`Scheduler`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Limits {
+    /// Maximum temperature in C at or below which new jobs may start.
+    pub start_below_c: f64,
+    /// Temperature in C above which running heavy jobs are paused.
+    pub pause_above_c: f64,
+    /// Temperature in C below which paused heavy jobs are resumed.
+    pub resume_below_c: f64,
+    /// Maximum number of concurrent light jobs.
+    pub max_light: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            start_below_c: 85.0,
+            pause_above_c: 90.0,
+            resume_below_c: 80.0,
+            max_light: 2,
+        }
+    }
+}
+
+/// Persistent execution timestamps and outcome for a single job.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobState {
+    /// Unix timestamp in seconds when the job was last started.
+    pub last_started: Option<u64>,
+    /// Unix timestamp in seconds when the job last finished.
+    pub last_finished: Option<u64>,
+    /// Whether the most recent finished run succeeded.
+    pub last_ok: Option<bool>,
+}
+
+/// Events emitted by [`Scheduler::tick`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// A job was started.
+    Started(String),
+    /// A running job finished.
+    Finished {
+        /// Identifier of the finished job.
+        id: String,
+        /// Whether the job exited with success.
+        ok: bool,
+    },
+    /// A running heavy job was paused due to temperature.
+    Paused(String),
+    /// A paused heavy job was resumed after cooling down.
+    Resumed(String),
+    /// A due job was not started because a scheduling rule blocked it.
+    Skipped {
+        /// Identifier of the skipped job.
+        id: String,
+        /// Human-readable reason naming the rule that blocked it.
+        reason: String,
+    },
+}
+
+impl fmt::Display for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Event::Started(id) => write!(f, "started: {id}"),
+            Event::Finished { id, ok } => write!(f, "finished: {id} (ok={ok})"),
+            Event::Paused(id) => write!(f, "paused: {id}"),
+            Event::Resumed(id) => write!(f, "resumed: {id}"),
+            Event::Skipped { id, reason } => write!(f, "skipped: {id} ({reason})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RunningJob {
+    id: String,
+    run_id: RunId,
+    resource_class: ResourceClass,
+    uses_common_crawl: bool,
+    paused: bool,
+}
+
+/// Schedules validated jobs while enforcing concurrency and thermal limits.
+pub struct Scheduler<T: Thermal, R: Runner> {
+    thermal: T,
+    runner: R,
+    limits: Limits,
+    jobs: Vec<(PathBuf, Job)>,
+    running: Vec<RunningJob>,
+    state: BTreeMap<String, JobState>,
+    requests: HashSet<String>,
+}
+
+impl<T: Thermal, R: Runner> Scheduler<T, R> {
+    /// Build a scheduler from `jobs`, rejecting any that fail `Job::validate`.
+    pub fn new(
+        thermal: T,
+        runner: R,
+        limits: Limits,
+        mut jobs: Vec<(PathBuf, Job)>,
+    ) -> Result<Self, QueueError> {
+        let mut invalid = Vec::new();
+        for (path, job) in &jobs {
+            let errs = job.validate();
+            if !errs.is_empty() {
+                invalid.push(format!("{}: {}", path.display(), errs.join(", ")));
+            }
+        }
+        if !invalid.is_empty() {
+            return Err(QueueError::InvalidJobs(invalid));
+        }
+
+        // Heavy jobs first, then by job id for deterministic ordering.
+        jobs.sort_by(|(_, a), (_, b)| {
+            class_rank(a.resource_class)
+                .cmp(&class_rank(b.resource_class))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        Ok(Self {
+            thermal,
+            runner,
+            limits,
+            jobs,
+            running: Vec::new(),
+            state: BTreeMap::new(),
+            requests: HashSet::new(),
+        })
+    }
+
+    /// Request a job by ID to run as soon as scheduling rules allow.
+    pub fn request(&mut self, id: &str) {
+        self.requests.insert(id.to_string());
+    }
+
+    /// Return the current in-memory per-job state map.
+    pub fn state(&self) -> &BTreeMap<String, JobState> {
+        &self.state
+    }
+
+    /// Return a reference to the runner.
+    pub fn runner(&self) -> &R {
+        &self.runner
+    }
+
+    /// Load persisted job state from `<state_dir>/queue-state.json` if present.
+    pub fn load_state(&mut self, state_dir: &Path) -> Result<(), QueueError> {
+        self.state = load_state_file(state_dir)?;
+        Ok(())
+    }
+
+    /// Save job state atomically to `<state_dir>/queue-state.json`.
+    pub fn save_state(&self, state_dir: &Path) -> Result<(), QueueError> {
+        fs::create_dir_all(state_dir)?;
+        let target = state_dir.join(STATE_FILE_NAME);
+        let tmp = state_dir.join("queue-state.json.tmp");
+        let json = serde_json::to_string_pretty(&self.state)?;
+        fs::write(&tmp, json)?;
+        fs::rename(&tmp, &target)?;
+        Ok(())
+    }
+
+    /// Advance the scheduler by one tick at `now` (Unix seconds) and return emitted events.
+    pub fn tick(&mut self, now: u64) -> Vec<Event> {
+        let mut events = Vec::new();
+
+        // 1. Poll running jobs first so finished ones stop counting toward limits in this tick.
+        let mut finished_indices = Vec::new();
+        for (idx, rj) in self.running.iter().enumerate() {
+            if let Some(ok) = self.runner.is_finished(rj.run_id) {
+                finished_indices.push((idx, ok));
+            }
+        }
+        for (idx, ok) in finished_indices.into_iter().rev() {
+            let rj = self.running.remove(idx);
+            let entry = self.state.entry(rj.id.clone()).or_default();
+            entry.last_finished = Some(now);
+            entry.last_ok = Some(ok);
+            events.push(Event::Finished { id: rj.id, ok });
+        }
+
+        // 2. Enforce thermal pause and resume hysteresis on running heavy jobs.
+        let temp = self.thermal.max_temp_c();
+        if let Some(t) = temp {
+            if t > self.limits.pause_above_c {
+                for rj in &mut self.running {
+                    if rj.resource_class == ResourceClass::Heavy
+                        && !rj.paused
+                        && self.runner.pause(rj.run_id).is_ok()
+                    {
+                        rj.paused = true;
+                        events.push(Event::Paused(rj.id.clone()));
+                    }
+                }
+            } else if t < self.limits.resume_below_c {
+                for rj in &mut self.running {
+                    if rj.resource_class == ResourceClass::Heavy
+                        && rj.paused
+                        && self.runner.resume(rj.run_id).is_ok()
+                    {
+                        rj.paused = false;
+                        events.push(Event::Resumed(rj.id.clone()));
+                    }
+                }
+            }
+        }
+
+        // 3. Evaluate due jobs in deterministic order and start or skip them.
+        for idx in 0..self.jobs.len() {
+            let (path, job) = &self.jobs[idx];
+            if self.running.iter().any(|r| r.id == job.id) {
+                continue;
+            }
+            if !self.is_due(job, now) {
+                continue;
+            }
+
+            if let Some(reason) = self.blocking_reason(job, temp) {
+                events.push(Event::Skipped {
+                    id: job.id.clone(),
+                    reason,
+                });
+                continue;
+            }
+
+            match self.runner.start(job, path) {
+                Ok(run_id) => {
+                    self.running.push(RunningJob {
+                        id: job.id.clone(),
+                        run_id,
+                        resource_class: job.resource_class,
+                        uses_common_crawl: job.uses_common_crawl,
+                        paused: false,
+                    });
+                    self.requests.remove(&job.id);
+                    let entry = self.state.entry(job.id.clone()).or_default();
+                    entry.last_started = Some(now);
+                    events.push(Event::Started(job.id.clone()));
+                }
+                Err(err) => {
+                    events.push(Event::Skipped {
+                        id: job.id.clone(),
+                        reason: format!("failed to start: {err}"),
+                    });
+                }
+            }
+        }
+
+        events
+    }
+
+    fn is_due(&self, job: &Job, now: u64) -> bool {
+        if let Some(start) = job.schedule.start.as_deref() {
+            if let Some(start_ts) = parse_date_utc_midnight(start) {
+                if now < start_ts {
+                    return false;
+                }
+            }
+        }
+
+        if self.requests.contains(&job.id) {
+            return true;
+        }
+
+        let interval_days = match job.schedule.every {
+            ScheduleEvery::Manual => return false,
+            ScheduleEvery::Daily => 1,
+            ScheduleEvery::Weekly => 7,
+            ScheduleEvery::Monthly => 30,
+            ScheduleEvery::Quarterly => 91,
+        };
+
+        let Some(last_started) = self.state.get(&job.id).and_then(|s| s.last_started) else {
+            return true;
+        };
+
+        now.saturating_sub(last_started) >= interval_days * SECS_PER_DAY
+    }
+
+    fn blocking_reason(&self, job: &Job, temp: Option<f64>) -> Option<String> {
+        if let Some(t) = temp {
+            if t > self.limits.start_below_c {
+                return Some(format!("too hot ({t:.1} C)"));
+            }
+        }
+
+        if job.resource_class == ResourceClass::Heavy
+            && self
+                .running
+                .iter()
+                .any(|r| r.resource_class == ResourceClass::Heavy)
+        {
+            return Some("another heavy job is running".to_string());
+        }
+
+        if job.uses_common_crawl && self.running.iter().any(|r| r.uses_common_crawl) {
+            return Some("another Common Crawl reader is running".to_string());
+        }
+
+        if job.resource_class == ResourceClass::Light {
+            let light_count = self
+                .running
+                .iter()
+                .filter(|r| r.resource_class == ResourceClass::Light)
+                .count();
+            if light_count >= self.limits.max_light {
+                return Some("light job limit reached".to_string());
+            }
+        }
+
+        None
+    }
+}
+
+/// Read `<state_dir>/queue-state.json`, returning an empty map if the file does not exist.
+pub fn load_state_file(state_dir: &Path) -> Result<BTreeMap<String, JobState>, QueueError> {
+    let path = state_dir.join(STATE_FILE_NAME);
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn class_rank(class: ResourceClass) -> u8 {
+    match class {
+        ResourceClass::Heavy => 0,
+        ResourceClass::Light => 1,
+    }
+}
+
+/// Convert a proleptic Gregorian calendar date to days since 1970-01-01.
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_date_utc_midnight(date: &str) -> Option<u64> {
+    let mut parts = date.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: i64 = parts.next()?.parse().ok()?;
+    let d: i64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let days = days_from_civil(y, m, d);
+    u64::try_from(days.saturating_mul(SECS_PER_DAY as i64)).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::job::{Frame, FrameSource, Output, OutputFormat, Schedule, Stage};
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    struct FakeThermal {
+        temp: Cell<Option<f64>>,
+    }
+
+    impl FakeThermal {
+        fn new(temp: Option<f64>) -> Self {
+            Self {
+                temp: Cell::new(temp),
+            }
+        }
+
+        fn set(&self, temp: Option<f64>) {
+            self.temp.set(temp);
+        }
+    }
+
+    impl Thermal for FakeThermal {
+        fn max_temp_c(&self) -> Option<f64> {
+            self.temp.get()
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeRunner {
+        next_id: RunId,
+        started: Vec<String>,
+        finished: HashMap<RunId, bool>,
+        paused: Vec<RunId>,
+        resumed: Vec<RunId>,
+    }
+
+    impl FakeRunner {
+        fn finish(&mut self, run_id: RunId, ok: bool) {
+            self.finished.insert(run_id, ok);
+        }
+    }
+
+    impl Runner for FakeRunner {
+        fn start(&mut self, job: &Job, _job_path: &Path) -> Result<RunId, QueueError> {
+            self.next_id += 1;
+            self.started.push(job.id.clone());
+            Ok(self.next_id)
+        }
+
+        fn is_finished(&mut self, id: RunId) -> Option<bool> {
+            self.finished.remove(&id)
+        }
+
+        fn pause(&mut self, id: RunId) -> Result<(), QueueError> {
+            self.paused.push(id);
+            Ok(())
+        }
+
+        fn resume(&mut self, id: RunId) -> Result<(), QueueError> {
+            self.resumed.push(id);
+            Ok(())
+        }
+    }
+
+    fn make_job(
+        id: &str,
+        class: ResourceClass,
+        uses_cc: bool,
+        every: ScheduleEvery,
+        start: Option<&str>,
+    ) -> (PathBuf, Job) {
+        let job = Job {
+            id: id.to_string(),
+            owner: "tester".to_string(),
+            question: "test question".to_string(),
+            resource_class: class,
+            uses_common_crawl: uses_cc,
+            retention_days: 30,
+            stages: vec![Stage::Frame],
+            checks: vec!["ok".to_string()],
+            frame: Frame {
+                source: FrameSource::File,
+                path: Some("domains.txt".to_string()),
+                job: None,
+                rules: None,
+                limit: None,
+            },
+            schedule: Schedule {
+                every,
+                start: start.map(str::to_string),
+            },
+            output: Output {
+                dir: "out".to_string(),
+                formats: vec![OutputFormat::Parquet],
+            },
+        };
+        (PathBuf::from(format!("{id}.toml")), job)
+    }
+
+    #[test]
+    fn invalid_jobs_are_rejected() {
+        let (_, mut bad) = make_job(
+            "Bad_Id",
+            ResourceClass::Light,
+            false,
+            ScheduleEvery::Daily,
+            None,
+        );
+        bad.owner = "   ".to_string();
+        let err = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            vec![(PathBuf::from("bad.toml"), bad)],
+        )
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("bad.toml"));
+    }
+
+    #[test]
+    fn rule_only_one_heavy_and_deterministic_order() {
+        let jobs = vec![
+            make_job(
+                "light-a",
+                ResourceClass::Light,
+                false,
+                ScheduleEvery::Daily,
+                None,
+            ),
+            make_job(
+                "heavy-b",
+                ResourceClass::Heavy,
+                false,
+                ScheduleEvery::Weekly,
+                None,
+            ),
+            make_job(
+                "heavy-a",
+                ResourceClass::Heavy,
+                false,
+                ScheduleEvery::Weekly,
+                None,
+            ),
+        ];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(Some(60.0)),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+
+        let events = sched.tick(1_000_000);
+        assert_eq!(
+            events,
+            vec![
+                Event::Started("heavy-a".to_string()),
+                Event::Skipped {
+                    id: "heavy-b".to_string(),
+                    reason: "another heavy job is running".to_string(),
+                },
+                Event::Started("light-a".to_string()),
+            ]
+        );
+        assert_eq!(sched.runner().started, vec!["heavy-a", "light-a"]);
+    }
+
+    #[test]
+    fn rule_common_crawl_across_heavy_and_light() {
+        let jobs = vec![
+            make_job(
+                "heavy-cc",
+                ResourceClass::Heavy,
+                true,
+                ScheduleEvery::Weekly,
+                None,
+            ),
+            make_job(
+                "light-cc",
+                ResourceClass::Light,
+                true,
+                ScheduleEvery::Daily,
+                None,
+            ),
+        ];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(Some(60.0)),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+
+        let events = sched.tick(1_000_000);
+        assert_eq!(
+            events,
+            vec![
+                Event::Started("heavy-cc".to_string()),
+                Event::Skipped {
+                    id: "light-cc".to_string(),
+                    reason: "another Common Crawl reader is running".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rule_light_limit_two_with_three_due() {
+        let jobs = vec![
+            make_job(
+                "light-1",
+                ResourceClass::Light,
+                false,
+                ScheduleEvery::Daily,
+                None,
+            ),
+            make_job(
+                "light-2",
+                ResourceClass::Light,
+                false,
+                ScheduleEvery::Daily,
+                None,
+            ),
+            make_job(
+                "light-3",
+                ResourceClass::Light,
+                false,
+                ScheduleEvery::Daily,
+                None,
+            ),
+        ];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(Some(60.0)),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+
+        let events = sched.tick(1_000_000);
+        assert_eq!(
+            events,
+            vec![
+                Event::Started("light-1".to_string()),
+                Event::Started("light-2".to_string()),
+                Event::Skipped {
+                    id: "light-3".to_string(),
+                    reason: "light job limit reached".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn thermal_start_threshold_and_unknown_allows() {
+        let jobs = vec![make_job(
+            "light-1",
+            ResourceClass::Light,
+            false,
+            ScheduleEvery::Daily,
+            None,
+        )];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(Some(85.1)),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+
+        let events = sched.tick(1_000_000);
+        assert_eq!(
+            events,
+            vec![Event::Skipped {
+                id: "light-1".to_string(),
+                reason: "too hot (85.1 C)".to_string(),
+            }]
+        );
+
+        sched.thermal.set(Some(85.0));
+        assert_eq!(
+            sched.tick(1_000_010),
+            vec![Event::Started("light-1".to_string())]
+        );
+
+        let jobs2 = vec![make_job(
+            "light-2",
+            ResourceClass::Light,
+            false,
+            ScheduleEvery::Daily,
+            None,
+        )];
+        let mut sched_unknown = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs2,
+        )
+        .unwrap();
+        assert_eq!(
+            sched_unknown.tick(1_000_000),
+            vec![Event::Started("light-2".to_string())]
+        );
+    }
+
+    #[test]
+    fn thermal_pause_hysteresis_and_resume_heavy_only() {
+        let jobs = vec![
+            make_job(
+                "heavy-1",
+                ResourceClass::Heavy,
+                false,
+                ScheduleEvery::Weekly,
+                None,
+            ),
+            make_job(
+                "light-1",
+                ResourceClass::Light,
+                false,
+                ScheduleEvery::Daily,
+                None,
+            ),
+        ];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(Some(70.0)),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+
+        sched.tick(100);
+        // Above 90.0: pause heavy only, once.
+        sched.thermal.set(Some(90.1));
+        assert_eq!(sched.tick(110), vec![Event::Paused("heavy-1".to_string())]);
+        assert_eq!(sched.runner().paused, vec![1]);
+
+        // Second tick above 90 does not pause twice.
+        assert!(sched.tick(120).is_empty());
+        assert_eq!(sched.runner().paused, vec![1]);
+
+        // At 85.0 (between 80 and 90): stays paused.
+        sched.thermal.set(Some(85.0));
+        assert!(sched.tick(130).is_empty());
+        assert!(sched.runner().resumed.is_empty());
+
+        // Below 80.0: resumed.
+        sched.thermal.set(Some(79.9));
+        assert_eq!(sched.tick(140), vec![Event::Resumed("heavy-1".to_string())]);
+        assert_eq!(sched.runner().resumed, vec![1]);
+    }
+
+    #[test]
+    fn finished_job_frees_slot_in_same_tick() {
+        let jobs = vec![
+            make_job(
+                "heavy-a",
+                ResourceClass::Heavy,
+                false,
+                ScheduleEvery::Weekly,
+                None,
+            ),
+            make_job(
+                "heavy-b",
+                ResourceClass::Heavy,
+                false,
+                ScheduleEvery::Weekly,
+                None,
+            ),
+        ];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(Some(60.0)),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+
+        let e1 = sched.tick(100);
+        assert_eq!(e1[0], Event::Started("heavy-a".to_string()));
+
+        sched.runner.finish(1, true);
+        let e2 = sched.tick(200);
+        assert_eq!(
+            e2,
+            vec![
+                Event::Finished {
+                    id: "heavy-a".to_string(),
+                    ok: true,
+                },
+                Event::Started("heavy-b".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn due_boundaries_start_date_and_manual_request() {
+        // 2026-01-02 00:00:00 UTC
+        let jan2 = parse_date_utc_midnight("2026-01-02").unwrap();
+        let jan1 = parse_date_utc_midnight("2026-01-01").unwrap();
+        assert_eq!(jan2 - jan1, SECS_PER_DAY);
+
+        for (every, days) in [
+            (ScheduleEvery::Daily, 1),
+            (ScheduleEvery::Weekly, 7),
+            (ScheduleEvery::Monthly, 30),
+            (ScheduleEvery::Quarterly, 91),
+        ] {
+            let jobs = vec![make_job(
+                "j1",
+                ResourceClass::Light,
+                false,
+                every,
+                Some("2026-01-02"),
+            )];
+            let mut sched = Scheduler::new(
+                FakeThermal::new(None),
+                FakeRunner::default(),
+                Limits::default(),
+                jobs,
+            )
+            .unwrap();
+
+            // Before start date: not due.
+            assert!(sched.tick(jan2 - 1).is_empty());
+            // At start date: due.
+            assert_eq!(sched.tick(jan2), vec![Event::Started("j1".to_string())]);
+            sched.runner.finish(1, true);
+            sched.tick(jan2 + 10);
+
+            // 1 second before boundary: not due.
+            let boundary = jan2 + days * SECS_PER_DAY;
+            assert!(sched.tick(boundary - 1).is_empty());
+            // At boundary: due.
+            assert_eq!(sched.tick(boundary), vec![Event::Started("j1".to_string())]);
+        }
+
+        // Manual job: only due after request.
+        let manual_jobs = vec![make_job(
+            "m1",
+            ResourceClass::Light,
+            false,
+            ScheduleEvery::Manual,
+            None,
+        )];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            manual_jobs,
+        )
+        .unwrap();
+        assert!(sched.tick(jan2).is_empty());
+        sched.request("m1");
+        assert_eq!(sched.tick(jan2 + 1), vec![Event::Started("m1".to_string())]);
+        sched.runner.finish(1, true);
+        assert_eq!(
+            sched.tick(jan2 + 2),
+            vec![Event::Finished {
+                id: "m1".to_string(),
+                ok: true
+            }]
+        );
+        // Does not re-run without another request.
+        assert!(sched.tick(jan2 + 100 * SECS_PER_DAY).is_empty());
+    }
+
+    #[test]
+    fn state_file_round_trip_prevents_restart_after_reload() {
+        let dir = TempDir::new().unwrap();
+        let jobs = vec![make_job(
+            "daily-1",
+            ResourceClass::Light,
+            false,
+            ScheduleEvery::Daily,
+            None,
+        )];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs.clone(),
+        )
+        .unwrap();
+
+        let t0 = 1_700_000_000;
+        assert_eq!(sched.tick(t0), vec![Event::Started("daily-1".to_string())]);
+        sched.runner.finish(1, true);
+        assert_eq!(
+            sched.tick(t0 + 60),
+            vec![Event::Finished {
+                id: "daily-1".to_string(),
+                ok: true,
+            }]
+        );
+        sched.save_state(dir.path()).unwrap();
+
+        let mut reloaded = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+        reloaded.load_state(dir.path()).unwrap();
+
+        // One hour later: still not due for a daily job.
+        assert!(reloaded.tick(t0 + 3600).is_empty());
+    }
+}

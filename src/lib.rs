@@ -2,4 +2,5 @@
 
 pub mod cli;
 pub mod job;
+pub mod queue;
 pub mod store;
