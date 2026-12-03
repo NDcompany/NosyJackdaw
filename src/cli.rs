@@ -9,7 +9,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
-use crate::job::Job;
+use crate::frame::classify::Rules;
+use crate::frame::sources::{common_crawl_source, file_source, past_results_source, FrameIter};
+use crate::frame::{write_frame, FrameError};
+use crate::job::{FrameSource, Job};
 use crate::queue::sched::{load_state_file, Limits, Scheduler};
 use crate::queue::thermal::SysfsThermal;
 use crate::queue::units::{job_service, queue_service};
@@ -42,6 +45,12 @@ pub enum Commands {
         /// Queue subcommand to run.
         #[command(subcommand)]
         command: QueueCommands,
+    },
+    /// Build and preview target frames for a job.
+    Frame {
+        /// Frame subcommand to run.
+        #[command(subcommand)]
+        command: FrameCommands,
     },
 }
 
@@ -109,6 +118,44 @@ pub enum JobCommands {
     },
 }
 
+/// Subcommands under `nosyjackdaw frame`.
+#[derive(Debug, Subcommand)]
+pub enum FrameCommands {
+    /// Build and store the target frame dataset for a job.
+    Build {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Common Crawl web-graph vertex files (.txt or .txt.gz).
+        #[arg(long = "graph", value_name = "FILE")]
+        graph: Vec<PathBuf>,
+        /// Keep roughly 1 in N hosts when sampling Common Crawl.
+        #[arg(long, value_name = "N")]
+        sample: Option<u32>,
+    },
+    /// Preview the first N frame entries without writing a dataset.
+    Preview {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Common Crawl web-graph vertex files (.txt or .txt.gz).
+        #[arg(long = "graph", value_name = "FILE")]
+        graph: Vec<PathBuf>,
+        /// Keep roughly 1 in N hosts when sampling Common Crawl.
+        #[arg(long, value_name = "N")]
+        sample: Option<u32>,
+        /// Maximum number of entries to print.
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        n: usize,
+    },
+}
+
 /// Execute the parsed CLI command and return the process exit code.
 pub fn run(cli: Cli) -> ExitCode {
     match cli.command {
@@ -134,6 +181,21 @@ pub fn run(cli: Cli) -> ExitCode {
                 state_dir,
                 out_dir,
             } => queue_units(&exe, &jobs_dir, &state_dir, &out_dir),
+        },
+        Commands::Frame { command } => match command {
+            FrameCommands::Build {
+                job,
+                data_dir,
+                graph,
+                sample,
+            } => frame_build(&job, &data_dir, &graph, sample),
+            FrameCommands::Preview {
+                job,
+                data_dir,
+                graph,
+                sample,
+                n,
+            } => frame_preview(&job, &data_dir, &graph, sample, n),
         },
     }
 }
@@ -351,5 +413,136 @@ fn queue_units(exe: &str, jobs_dir: &str, state_dir: &str, out_dir: &Path) -> Ex
     }
     println!("wrote {}", queue_path.display());
     println!("wrote {}", job_path.display());
+    ExitCode::SUCCESS
+}
+
+fn load_valid_job(job_path: &Path) -> Result<Job, ExitCode> {
+    let job = match Job::load(job_path) {
+        Ok(job) => job,
+        Err(err) => {
+            eprintln!("error: {}: {err}", job_path.display());
+            return Err(ExitCode::FAILURE);
+        }
+    };
+    let errors = job.validate();
+    if !errors.is_empty() {
+        for msg in errors {
+            eprintln!("error: {}: {msg}", job_path.display());
+        }
+        return Err(ExitCode::FAILURE);
+    }
+    Ok(job)
+}
+
+fn build_frame_source(
+    job: &Job,
+    data_dir: &Path,
+    graph: &[PathBuf],
+    sample: Option<u32>,
+) -> Result<(FrameIter, &'static str), FrameError> {
+    match job.frame.source {
+        FrameSource::File => {
+            let path = job
+                .frame
+                .path
+                .as_deref()
+                .ok_or_else(|| FrameError::Input("missing frame.path".to_string()))?;
+            let iter = file_source(Path::new(path), job.frame.limit)?;
+            Ok((iter, "file"))
+        }
+        FrameSource::PastResults => {
+            let past_job = job
+                .frame
+                .job
+                .as_deref()
+                .ok_or_else(|| FrameError::Input("missing frame.job".to_string()))?;
+            let iter = past_results_source(data_dir, past_job, job.frame.limit)?;
+            Ok((iter, "past_results"))
+        }
+        FrameSource::CommonCrawl => {
+            if graph.is_empty() {
+                return Err(FrameError::Input(
+                    "--graph is required when frame.source = \"common_crawl\"".to_string(),
+                ));
+            }
+            let rules_path = job
+                .frame
+                .rules
+                .as_deref()
+                .ok_or_else(|| FrameError::Input("missing frame.rules".to_string()))?;
+            let rules = Rules::load(rules_path)?;
+            let iter = common_crawl_source(graph, rules, job.frame.limit, sample)?;
+            Ok((iter, "common_crawl"))
+        }
+    }
+}
+
+fn frame_build(
+    job_path: &Path,
+    data_dir: &Path,
+    graph: &[PathBuf],
+    sample: Option<u32>,
+) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+
+    let frame_dir = data_dir.join(&job.id).join("frame");
+    if frame_dir.join("DONE").is_file() {
+        println!("frame already done");
+        return ExitCode::SUCCESS;
+    }
+
+    let (iter, source_name) = match build_frame_source(&job, data_dir, graph, sample) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match write_frame(iter, &frame_dir, source_name) {
+        Ok(summary) => {
+            println!("rows={} parts={}", summary.rows, summary.parts);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn frame_preview(
+    job_path: &Path,
+    data_dir: &Path,
+    graph: &[PathBuf],
+    sample: Option<u32>,
+    n: usize,
+) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+
+    let (iter, _) = match build_frame_source(&job, data_dir, graph, sample) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    for entry_res in iter.take(n) {
+        match entry_res {
+            Ok(entry) => {
+                println!("{}\t{}", entry.host, entry.label.as_deref().unwrap_or(""));
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
     ExitCode::SUCCESS
 }
