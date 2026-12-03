@@ -22,6 +22,7 @@ use crate::queue::sched::{load_state_file, Limits, Scheduler};
 use crate::queue::thermal::SysfsThermal;
 use crate::queue::units::{job_service, queue_service};
 use crate::queue::ProcessRunner;
+use crate::tls::{run_tls, RustlsBackend, TlsRunOptions};
 
 /// NosyJackdaw research engine CLI.
 #[derive(Debug, Parser)]
@@ -62,6 +63,12 @@ pub enum Commands {
         /// DNS subcommand to run.
         #[command(subcommand)]
         command: DnsCommands,
+    },
+    /// Inspect TLS certificates and handshakes for a job's target frame.
+    Tls {
+        /// TLS subcommand to run.
+        #[command(subcommand)]
+        command: TlsCommands,
     },
 }
 
@@ -190,6 +197,29 @@ pub enum DnsCommands {
     },
 }
 
+/// Subcommands under `nosyjackdaw tls`.
+#[derive(Debug, Subcommand)]
+pub enum TlsCommands {
+    /// Inspect TLS certificates for hosts in a job's frame dataset.
+    Run {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Maximum number of concurrent in-flight TLS handshakes.
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        concurrency: usize,
+        /// Maximum number of TLS handshakes started per second.
+        #[arg(long, default_value_t = 20, value_name = "N")]
+        qps: u32,
+        /// Target TCP port for TLS connections.
+        #[arg(long, default_value_t = 443, value_name = "PORT")]
+        port: u16,
+    },
+}
+
 /// Execute the parsed CLI command and return the process exit code.
 pub fn run(cli: Cli) -> ExitCode {
     match cli.command {
@@ -239,6 +269,15 @@ pub fn run(cli: Cli) -> ExitCode {
                 qps,
                 resolver,
             } => dns_run(&job, &data_dir, concurrency, qps, &resolver),
+        },
+        Commands::Tls { command } => match command {
+            TlsCommands::Run {
+                job,
+                data_dir,
+                concurrency,
+                qps,
+                port,
+            } => tls_run(&job, &data_dir, concurrency, qps, port),
         },
     }
 }
@@ -652,6 +691,60 @@ fn dns_run(
         now,
         DEFAULT_CHUNK_SIZE,
     )) {
+        Ok(summary) => {
+            println!("rows={} parts={}", summary.rows, summary.parts);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn tls_run(job_path: &Path, data_dir: &Path, concurrency: usize, qps: u32, port: u16) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+
+    if !job.stages.contains(&Stage::Tls) {
+        eprintln!(
+            "error: {}: job stages do not include tls",
+            job_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let backend = match RustlsBackend::with_default_timeout() {
+        Ok(b) => Arc::new(b),
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to build tokio runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let frame_dir = data_dir.join(&job.id).join("frame");
+    let out_dir = data_dir.join(&job.id).join("tls");
+    let now = i64::try_from(now_unix_secs()).unwrap_or(i64::MAX);
+    let opts = TlsRunOptions {
+        max_in_flight: concurrency,
+        qps,
+        port,
+        ..TlsRunOptions::default()
+    };
+
+    match rt.block_on(run_tls(backend, &frame_dir, &out_dir, now, opts)) {
         Ok(summary) => {
             println!("rows={} parts={}", summary.rows, summary.parts);
             ExitCode::SUCCESS
