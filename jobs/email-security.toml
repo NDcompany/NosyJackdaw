@@ -1,0 +1,21 @@
+id = "email-security-2026-12"
+owner = "N&D Co."
+question = "How many small business sites publish SPF and DMARC?"
+resource_class = "light"
+uses_common_crawl = false
+retention_days = 730
+stages = ["frame", "dns"]
+checks = ["spf", "dmarc"]
+
+[frame]
+source = "file"
+path = "frames/sample.txt"
+limit = 10000
+
+[schedule]
+every = "monthly"
+start = "2027-03-01"
+
+[output]
+dir = "results/email-security"
+formats = ["parquet", "html"]

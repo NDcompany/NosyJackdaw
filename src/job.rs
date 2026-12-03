@@ -1,0 +1,483 @@
+//! Job definition parsing and validation.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use serde::Deserialize;
+
+/// A complete NosyJackdaw research job definition.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Job {
+    /// Unique kebab-case identifier for the job.
+    pub id: String,
+    /// Person or organization responsible for the job.
+    pub owner: String,
+    /// Research question this job answers.
+    pub question: String,
+    /// Resource profile for scheduling limits.
+    pub resource_class: ResourceClass,
+    /// Whether this job is permitted to use Common Crawl data.
+    pub uses_common_crawl: bool,
+    /// Number of days to retain job outputs, from 1 to 3650.
+    pub retention_days: u32,
+    /// Ordered pipeline stages to execute, starting with `frame`.
+    pub stages: Vec<Stage>,
+    /// Checks to run during the job.
+    pub checks: Vec<String>,
+    /// Input frame configuration.
+    pub frame: Frame,
+    /// Job schedule configuration.
+    pub schedule: Schedule,
+    /// Output directory and formats.
+    pub output: Output,
+}
+
+/// Resource consumption class of a job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceClass {
+    /// Lightweight job that may run daily.
+    Light,
+    /// Heavy job restricted to weekly or less frequent schedules.
+    Heavy,
+}
+
+/// Pipeline stages supported by NosyJackdaw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Build the target domain frame.
+    Frame,
+    /// Fetch and inspect homepages.
+    Homepage,
+    /// Fetch and inspect key pages.
+    KeyPages,
+    /// Query DNS records.
+    Dns,
+    /// Inspect TLS certificates and configuration.
+    Tls,
+    /// Query historical Common Crawl data.
+    History,
+    /// Run analysis over collected data.
+    Analyze,
+    /// Render final reports.
+    Report,
+}
+
+/// Input frame source configuration.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Frame {
+    /// Where the frame domains come from.
+    pub source: FrameSource,
+    /// Path to a domain list file when `source = "file"`.
+    pub path: Option<String>,
+    /// Past job ID when `source = "past_results"`.
+    pub job: Option<String>,
+    /// Path to Common Crawl selection rules when `source = "common_crawl"`.
+    pub rules: Option<String>,
+    /// Optional maximum number of targets to include.
+    pub limit: Option<u64>,
+}
+
+/// Supported sources for building a job's domain frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameSource {
+    /// Read domains from a local file.
+    File,
+    /// Reuse domains from a previous job's results.
+    PastResults,
+    /// Select domains from Common Crawl using rules.
+    CommonCrawl,
+}
+
+/// Schedule configuration for a job.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    /// How often the job runs.
+    pub every: ScheduleEvery,
+    /// Optional start date in YYYY-MM-DD format.
+    pub start: Option<String>,
+}
+
+/// Supported recurrence intervals for a job schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleEvery {
+    /// Run only when invoked manually.
+    Manual,
+    /// Run once per day.
+    Daily,
+    /// Run once per week.
+    Weekly,
+    /// Run once per month.
+    Monthly,
+    /// Run once per quarter.
+    Quarterly,
+}
+
+/// Output configuration for a job.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Output {
+    /// Relative output directory path.
+    pub dir: String,
+    /// Output formats to produce.
+    pub formats: Vec<OutputFormat>,
+}
+
+/// Supported output file formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutputFormat {
+    /// Apache Parquet dataset.
+    Parquet,
+    /// Comma-separated values.
+    Csv,
+    /// HTML report.
+    Html,
+    /// Plain text summary.
+    Text,
+}
+
+/// Errors returned when loading or parsing a job file.
+#[derive(Debug)]
+pub enum JobError {
+    /// Reading the job file from disk failed.
+    Io(std::io::Error),
+    /// Parsing the TOML content failed.
+    Parse(toml::de::Error),
+}
+
+impl fmt::Display for JobError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JobError::Io(err) => write!(f, "failed to read job file: {err}"),
+            JobError::Parse(err) => write!(f, "invalid TOML: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for JobError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            JobError::Io(err) => Some(err),
+            JobError::Parse(err) => Some(err),
+        }
+    }
+}
+
+impl From<std::io::Error> for JobError {
+    fn from(err: std::io::Error) -> Self {
+        JobError::Io(err)
+    }
+}
+
+impl From<toml::de::Error> for JobError {
+    fn from(err: toml::de::Error) -> Self {
+        JobError::Parse(err)
+    }
+}
+
+impl Job {
+    /// Parse a job definition from a TOML string.
+    pub fn from_toml(input: &str) -> Result<Self, JobError> {
+        Ok(toml::from_str(input)?)
+    }
+
+    /// Load and parse a job definition from a file path.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, JobError> {
+        let content = fs::read_to_string(path)?;
+        Self::from_toml(&content)
+    }
+
+    /// Validate all fields and cross-field rules, returning all error messages.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+
+        if !is_kebab_id(&self.id) {
+            errors.push(
+                "id must be kebab-case (1 to 64 a-z, 0-9, '-', no leading/trailing '-')"
+                    .to_string(),
+            );
+        }
+
+        if self.owner.trim().is_empty() {
+            errors.push("owner must not be empty".to_string());
+        }
+
+        if self.question.trim().is_empty() {
+            errors.push("question must be non-empty".to_string());
+        }
+
+        if !(1..=3650).contains(&self.retention_days) {
+            errors.push("retention_days must be between 1 and 3650".to_string());
+        }
+
+        self.validate_stages(&mut errors);
+        self.validate_checks(&mut errors);
+        self.validate_frame(&mut errors);
+        self.validate_schedule(&mut errors);
+        self.validate_output(&mut errors);
+
+        errors
+    }
+
+    fn validate_stages(&self, errors: &mut Vec<String>) {
+        if self.stages.is_empty() {
+            errors.push("stages must not be empty".to_string());
+            return;
+        }
+
+        if self.stages[0] != Stage::Frame {
+            errors.push("stages must start with \"frame\"".to_string());
+        }
+
+        let mut seen = HashSet::new();
+        for stage in &self.stages {
+            if !seen.insert(*stage) {
+                errors.push(format!("duplicate stage: {stage:?}"));
+            }
+        }
+
+        if self.stages.contains(&Stage::History) && !self.uses_common_crawl {
+            errors.push("stage \"history\" requires uses_common_crawl = true".to_string());
+        }
+    }
+
+    fn validate_checks(&self, errors: &mut Vec<String>) {
+        if self.checks.is_empty() {
+            errors.push("checks must not be empty".to_string());
+            return;
+        }
+
+        let mut seen = HashSet::new();
+        for check in &self.checks {
+            if !is_kebab_id(check) {
+                errors.push(format!("invalid check id '{check}': must be kebab-case"));
+            }
+            if !seen.insert(check.as_str()) {
+                errors.push(format!("duplicate check: '{check}'"));
+            }
+        }
+    }
+
+    fn validate_frame(&self, errors: &mut Vec<String>) {
+        match self.frame.source {
+            FrameSource::File => {
+                if self
+                    .frame
+                    .path
+                    .as_deref()
+                    .is_none_or(|p| p.trim().is_empty())
+                {
+                    errors.push("frame.path is required when frame.source = \"file\"".to_string());
+                }
+                if self.frame.job.is_some() {
+                    errors
+                        .push("frame.job must be absent when frame.source = \"file\"".to_string());
+                }
+                if self.frame.rules.is_some() {
+                    errors.push(
+                        "frame.rules must be absent when frame.source = \"file\"".to_string(),
+                    );
+                }
+            }
+            FrameSource::PastResults => {
+                match self.frame.job.as_deref() {
+                    None => errors.push(
+                        "frame.job is required when frame.source = \"past_results\"".to_string(),
+                    ),
+                    Some(job_id) if !is_kebab_id(job_id) => errors.push(format!(
+                        "frame.job '{job_id}' must be a valid kebab-case job id"
+                    )),
+                    Some(_) => {}
+                }
+                if self.frame.path.is_some() {
+                    errors.push(
+                        "frame.path must be absent when frame.source = \"past_results\""
+                            .to_string(),
+                    );
+                }
+                if self.frame.rules.is_some() {
+                    errors.push(
+                        "frame.rules must be absent when frame.source = \"past_results\""
+                            .to_string(),
+                    );
+                }
+            }
+            FrameSource::CommonCrawl => {
+                if self
+                    .frame
+                    .rules
+                    .as_deref()
+                    .is_none_or(|r| r.trim().is_empty())
+                {
+                    errors.push(
+                        "frame.rules is required when frame.source = \"common_crawl\"".to_string(),
+                    );
+                }
+                if self.frame.path.is_some() {
+                    errors.push(
+                        "frame.path must be absent when frame.source = \"common_crawl\""
+                            .to_string(),
+                    );
+                }
+                if self.frame.job.is_some() {
+                    errors.push(
+                        "frame.job must be absent when frame.source = \"common_crawl\"".to_string(),
+                    );
+                }
+                if !self.uses_common_crawl {
+                    errors.push(
+                        "frame.source = \"common_crawl\" requires uses_common_crawl = true"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        if self.frame.limit == Some(0) {
+            errors.push("frame.limit must be greater than 0".to_string());
+        }
+    }
+
+    fn validate_schedule(&self, errors: &mut Vec<String>) {
+        if self.resource_class == ResourceClass::Heavy
+            && self.schedule.every == ScheduleEvery::Daily
+        {
+            errors.push("heavy jobs may run at most weekly".to_string());
+        }
+
+        if let Some(start) = &self.schedule.start {
+            if !is_valid_date(start) {
+                errors.push(format!(
+                    "schedule.start '{start}' must be a valid YYYY-MM-DD date"
+                ));
+            }
+        }
+    }
+
+    fn validate_output(&self, errors: &mut Vec<String>) {
+        if !is_safe_relative_dir(&self.output.dir) {
+            errors.push(
+                "output.dir must be a non-empty relative path without '..', leading '/', '\\', or drive letter"
+                    .to_string(),
+            );
+        }
+
+        if self.output.formats.is_empty() {
+            errors.push("output.formats must not be empty".to_string());
+            return;
+        }
+
+        let mut seen = HashSet::new();
+        for format in &self.output.formats {
+            if !seen.insert(*format) {
+                errors.push(format!("duplicate output format: {format:?}"));
+            }
+        }
+    }
+}
+
+fn is_kebab_id(s: &str) -> bool {
+    let len = s.len();
+    if !(1..=64).contains(&len) {
+        return false;
+    }
+    if s.starts_with('-') || s.ends_with('-') {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn is_safe_relative_dir(s: &str) -> bool {
+    if s.trim().is_empty() {
+        return false;
+    }
+    if s.starts_with('/') || s.starts_with('\\') {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    !s.split(['/', '\\']).any(|part| part == "..")
+}
+
+fn is_valid_date(s: &str) -> bool {
+    if !s.is_ascii() || s.len() != 10 {
+        return false;
+    }
+    let b = s.as_bytes();
+    if b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    for (idx, byte) in b.iter().enumerate() {
+        if idx != 4 && idx != 7 && !byte.is_ascii_digit() {
+            return false;
+        }
+    }
+
+    let Ok(year) = s[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = s[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = s[8..10].parse::<u32>() else {
+        return false;
+    };
+
+    if !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+
+    day <= max_day
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kebab_id_validation() {
+        assert!(is_kebab_id("email-security-2026-12"));
+        assert!(is_kebab_id("a"));
+        assert!(!is_kebab_id(""));
+        assert!(!is_kebab_id("-leading"));
+        assert!(!is_kebab_id("trailing-"));
+        assert!(!is_kebab_id("UpperCase"));
+        assert!(!is_kebab_id("under_score"));
+        assert!(!is_kebab_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn date_validation() {
+        assert!(is_valid_date("2027-03-01"));
+        assert!(is_valid_date("2028-02-29"));
+        assert!(!is_valid_date("2027-02-29"));
+        assert!(!is_valid_date("2027-02-30"));
+        assert!(!is_valid_date("2027-13-01"));
+        assert!(!is_valid_date("2027-00-10"));
+        assert!(!is_valid_date("2027-01-00"));
+        assert!(!is_valid_date("2027/03/01"));
+        assert!(!is_valid_date("+027-03-01"));
+        assert!(!is_valid_date("２０２７-０３-０１"));
+    }
+}
