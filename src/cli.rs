@@ -20,10 +20,10 @@ use crate::frame::classify::Rules;
 use crate::frame::sources::{common_crawl_source, file_source, past_results_source, FrameIter};
 use crate::frame::{write_frame, FrameError};
 use crate::job::{FrameSource, Job, Stage};
-use crate::queue::sched::{load_state_file, Limits, Scheduler};
+use crate::queue::sched::{apply_controls, load_state_file, read_running, Limits, Scheduler};
 use crate::queue::thermal::SysfsThermal;
 use crate::queue::units::{job_service, queue_service};
-use crate::queue::ProcessRunner;
+use crate::queue::{tail_log, ProcessRunner};
 use crate::report::build_report;
 use crate::report::spec::ReportSpec;
 use crate::tls::{run_tls, RustlsBackend, TlsRunOptions};
@@ -138,6 +138,45 @@ pub enum QueueCommands {
         /// Output directory for unit files.
         #[arg(long, value_name = "DIR")]
         out_dir: PathBuf,
+    },
+    /// Pause a running job on the next queue tick.
+    Pause {
+        /// Job ID to pause.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Directory for queue state and control files.
+        #[arg(long, value_name = "DIR")]
+        state_dir: PathBuf,
+    },
+    /// Resume a paused job on the next queue tick.
+    Resume {
+        /// Job ID to resume.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Directory for queue state and control files.
+        #[arg(long, value_name = "DIR")]
+        state_dir: PathBuf,
+    },
+    /// Stop a running job on the next queue tick.
+    Stop {
+        /// Job ID to stop.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Directory for queue state and control files.
+        #[arg(long, value_name = "DIR")]
+        state_dir: PathBuf,
+    },
+    /// Print the last lines of a job's log file.
+    Tail {
+        /// Job ID whose log to read.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Directory for queue state and log files.
+        #[arg(long, value_name = "DIR")]
+        state_dir: PathBuf,
+        /// Number of trailing lines to print.
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        lines: usize,
     },
 }
 
@@ -316,6 +355,14 @@ pub fn run(cli: Cli) -> ExitCode {
                 state_dir,
                 out_dir,
             } => queue_units(&exe, &jobs_dir, &state_dir, &out_dir),
+            QueueCommands::Pause { id, state_dir } => queue_control("pause", &id, &state_dir),
+            QueueCommands::Resume { id, state_dir } => queue_control("resume", &id, &state_dir),
+            QueueCommands::Stop { id, state_dir } => queue_control("stop", &id, &state_dir),
+            QueueCommands::Tail {
+                id,
+                state_dir,
+                lines,
+            } => queue_tail(&id, &state_dir, lines),
         },
         Commands::Frame { command } => match command {
             FrameCommands::Build {
@@ -494,7 +541,8 @@ fn queue_run(jobs_dir: &Path, state_dir: &Path, interval: u64, once: bool) -> Ex
         }
     };
 
-    let runner = ProcessRunner::new(exe, vec!["job".to_string(), "run".to_string()]);
+    let runner = ProcessRunner::new(exe, vec!["job".to_string(), "run".to_string()])
+        .with_log_dir(state_dir.join("logs"));
     let mut scheduler =
         match Scheduler::new(SysfsThermal::default(), runner, Limits::default(), jobs) {
             Ok(s) => s,
@@ -511,6 +559,9 @@ fn queue_run(jobs_dir: &Path, state_dir: &Path, interval: u64, once: bool) -> Ex
 
     loop {
         apply_requests(&mut scheduler, state_dir);
+        for ev in apply_controls(&mut scheduler, state_dir) {
+            println!("{ev}");
+        }
         let events = scheduler.tick(now_unix_secs());
         for ev in events {
             println!("{ev}");
@@ -549,7 +600,59 @@ fn queue_request(id: &str, state_dir: &Path) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn queue_control(verb: &str, id: &str, state_dir: &Path) -> ExitCode {
+    if !is_kebab_id(id) {
+        eprintln!("error: invalid job id '{id}': must be kebab-case");
+        return ExitCode::FAILURE;
+    }
+    if let Err(err) = fs::create_dir_all(state_dir) {
+        eprintln!("error: failed to create {}: {err}", state_dir.display());
+        return ExitCode::FAILURE;
+    }
+    let ctrl_path = state_dir.join("controls.txt");
+    let mut file = match OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ctrl_path)
+    {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!("error: failed to open {}: {err}", ctrl_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(err) = writeln!(file, "{verb} {id}") {
+        eprintln!("error: failed to write {}: {err}", ctrl_path.display());
+        return ExitCode::FAILURE;
+    }
+    println!("{verb}: {id}");
+    ExitCode::SUCCESS
+}
+
+fn queue_tail(id: &str, state_dir: &Path, lines: usize) -> ExitCode {
+    let logs_dir = state_dir.join("logs");
+    match tail_log(&logs_dir, id, lines) {
+        Ok(out) => {
+            for line in out {
+                println!("{line}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn queue_status(state_dir: &Path) -> ExitCode {
+    let running = match read_running(state_dir) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: failed to read running jobs: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let state = match load_state_file(state_dir) {
         Ok(s) => s,
         Err(err) => {
@@ -557,9 +660,16 @@ fn queue_status(state_dir: &Path) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if state.is_empty() {
+    if running.is_empty() && state.is_empty() {
         println!("no queue state");
         return ExitCode::SUCCESS;
+    }
+    for r in running {
+        if r.paused {
+            println!("running: {} (paused)", r.id);
+        } else {
+            println!("running: {}", r.id);
+        }
     }
     for (id, st) in state {
         println!(

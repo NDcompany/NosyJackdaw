@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::analyze::study::is_kebab_id;
 use crate::job::{Job, ResourceClass, ScheduleEvery};
 use crate::queue::thermal::Thermal;
 use crate::queue::{QueueError, RunId, Runner};
 
 const SECS_PER_DAY: u64 = 86_400;
 const STATE_FILE_NAME: &str = "queue-state.json";
+const RUNNING_FILE_NAME: &str = "running.json";
+const CONTROLS_FILE_NAME: &str = "controls.txt";
 
 /// Machine-safety limits enforced by [`Scheduler`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -86,13 +89,30 @@ impl fmt::Display for Event {
     }
 }
 
+/// Snapshot of a currently running job persisted in `running.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningInfo {
+    /// Job identifier.
+    pub id: String,
+    /// Unix timestamp in seconds when this run started.
+    pub started_at: u64,
+    /// Whether the job is currently paused.
+    pub paused: bool,
+    /// Whether the job was paused manually rather than by thermal limits.
+    pub manual_paused: bool,
+    /// Resource class of the job.
+    pub class: ResourceClass,
+}
+
 #[derive(Debug, Clone)]
 struct RunningJob {
     id: String,
     run_id: RunId,
+    started_at: u64,
     resource_class: ResourceClass,
     uses_common_crawl: bool,
     paused: bool,
+    manual_paused: bool,
 }
 
 /// Schedules validated jobs while enforcing concurrency and thermal limits.
@@ -104,6 +124,7 @@ pub struct Scheduler<T: Thermal, R: Runner> {
     running: Vec<RunningJob>,
     state: BTreeMap<String, JobState>,
     requests: HashSet<String>,
+    last_now: Option<u64>,
 }
 
 impl<T: Thermal, R: Runner> Scheduler<T, R> {
@@ -140,6 +161,7 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
             running: Vec::new(),
             state: BTreeMap::new(),
             requests: HashSet::new(),
+            last_now: None,
         })
     }
 
@@ -164,7 +186,7 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
         Ok(())
     }
 
-    /// Save job state atomically to `<state_dir>/queue-state.json`.
+    /// Save job state and running jobs atomically to `<state_dir>/queue-state.json` and `running.json`.
     pub fn save_state(&self, state_dir: &Path) -> Result<(), QueueError> {
         fs::create_dir_all(state_dir)?;
         let target = state_dir.join(STATE_FILE_NAME);
@@ -172,11 +194,112 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
         let json = serde_json::to_string_pretty(&self.state)?;
         fs::write(&tmp, json)?;
         fs::rename(&tmp, &target)?;
+
+        let running: Vec<RunningInfo> = self
+            .running
+            .iter()
+            .map(|r| RunningInfo {
+                id: r.id.clone(),
+                started_at: r.started_at,
+                paused: r.paused,
+                manual_paused: r.manual_paused,
+                class: r.resource_class,
+            })
+            .collect();
+        let running_target = state_dir.join(RUNNING_FILE_NAME);
+        let running_tmp = state_dir.join("running.json.tmp");
+        let running_json = serde_json::to_string_pretty(&running)?;
+        fs::write(&running_tmp, running_json)?;
+        fs::rename(&running_tmp, &running_target)?;
         Ok(())
+    }
+
+    /// Manually pause a running job by ID; thermal resume will not unpause it.
+    pub fn manual_pause(&mut self, id: &str) -> Event {
+        let Some(rj) = self.running.iter_mut().find(|r| r.id == id) else {
+            return Event::Skipped {
+                id: id.to_string(),
+                reason: "not running".to_string(),
+            };
+        };
+        if !rj.paused {
+            if let Err(err) = self.runner.pause(rj.run_id) {
+                return Event::Skipped {
+                    id: rj.id.clone(),
+                    reason: format!("failed to pause: {err}"),
+                };
+            }
+            rj.paused = true;
+        }
+        rj.manual_paused = true;
+        Event::Paused(rj.id.clone())
+    }
+
+    /// Manually resume a paused job by ID unless a heavy job is above `pause_above_c`.
+    pub fn manual_resume(&mut self, id: &str) -> Event {
+        let Some(rj) = self.running.iter_mut().find(|r| r.id == id) else {
+            return Event::Skipped {
+                id: id.to_string(),
+                reason: "not running".to_string(),
+            };
+        };
+        rj.manual_paused = false;
+        if rj.resource_class == ResourceClass::Heavy {
+            if let Some(t) = self.thermal.max_temp_c() {
+                if t > self.limits.pause_above_c {
+                    return Event::Skipped {
+                        id: rj.id.clone(),
+                        reason: format!("too hot ({t:.1} C)"),
+                    };
+                }
+            }
+        }
+        if !rj.paused {
+            return Event::Skipped {
+                id: rj.id.clone(),
+                reason: "not paused".to_string(),
+            };
+        }
+        if let Err(err) = self.runner.resume(rj.run_id) {
+            return Event::Skipped {
+                id: rj.id.clone(),
+                reason: format!("failed to resume: {err}"),
+            };
+        }
+        rj.paused = false;
+        Event::Resumed(rj.id.clone())
+    }
+
+    /// Stop a running job by ID and record `last_ok = Some(false)`.
+    pub fn stop(&mut self, id: &str) -> Event {
+        let Some(idx) = self.running.iter().position(|r| r.id == id) else {
+            return Event::Skipped {
+                id: id.to_string(),
+                reason: "not running".to_string(),
+            };
+        };
+        let run_id = self.running[idx].run_id;
+        if let Err(err) = self.runner.stop(run_id) {
+            return Event::Skipped {
+                id: id.to_string(),
+                reason: format!("failed to stop: {err}"),
+            };
+        }
+        let rj = self.running.remove(idx);
+        let entry = self.state.entry(rj.id.clone()).or_default();
+        if let Some(now) = self.last_now {
+            entry.last_finished = Some(now);
+        }
+        entry.last_ok = Some(false);
+        Event::Finished {
+            id: rj.id,
+            ok: false,
+        }
     }
 
     /// Advance the scheduler by one tick at `now` (Unix seconds) and return emitted events.
     pub fn tick(&mut self, now: u64) -> Vec<Event> {
+        self.last_now = Some(now);
         let mut events = Vec::new();
 
         // 1. Poll running jobs first so finished ones stop counting toward limits in this tick.
@@ -211,6 +334,7 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
                 for rj in &mut self.running {
                     if rj.resource_class == ResourceClass::Heavy
                         && rj.paused
+                        && !rj.manual_paused
                         && self.runner.resume(rj.run_id).is_ok()
                     {
                         rj.paused = false;
@@ -243,9 +367,11 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
                     self.running.push(RunningJob {
                         id: job.id.clone(),
                         run_id,
+                        started_at: now,
                         resource_class: job.resource_class,
                         uses_common_crawl: job.uses_common_crawl,
                         paused: false,
+                        manual_paused: false,
                     });
                     self.requests.remove(&job.id);
                     let entry = self.state.entry(job.id.clone()).or_default();
@@ -337,6 +463,53 @@ pub fn load_state_file(state_dir: &Path) -> Result<BTreeMap<String, JobState>, Q
     Ok(serde_json::from_str(&raw)?)
 }
 
+/// Read `<state_dir>/running.json`, returning an empty vector if the file does not exist.
+pub fn read_running(state_dir: &Path) -> Result<Vec<RunningInfo>, QueueError> {
+    let path = state_dir.join(RUNNING_FILE_NAME);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = fs::read_to_string(path)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+/// Read, apply, and remove `<state_dir>/controls.txt`, returning emitted events.
+pub fn apply_controls<T: Thermal, R: Runner>(
+    scheduler: &mut Scheduler<T, R>,
+    state_dir: &Path,
+) -> Vec<Event> {
+    let ctrl_path = state_dir.join(CONTROLS_FILE_NAME);
+    let Ok(content) = fs::read_to_string(&ctrl_path) else {
+        return Vec::new();
+    };
+    let mut events = Vec::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(verb), Some(id), None) = (parts.next(), parts.next(), parts.next()) else {
+            eprintln!("warning: ignoring malformed control line: {trimmed}");
+            continue;
+        };
+        if !is_kebab_id(id) {
+            eprintln!("warning: ignoring invalid control id '{id}'");
+            continue;
+        }
+        match verb {
+            "pause" => events.push(scheduler.manual_pause(id)),
+            "resume" => events.push(scheduler.manual_resume(id)),
+            "stop" => events.push(scheduler.stop(id)),
+            _ => eprintln!("warning: ignoring unknown control command: {trimmed}"),
+        }
+    }
+    if let Err(err) = fs::remove_file(&ctrl_path) {
+        eprintln!("warning: failed to remove {}: {err}", ctrl_path.display());
+    }
+    events
+}
+
 fn class_rank(class: ResourceClass) -> u8 {
     match class {
         ResourceClass::Heavy => 0,
@@ -403,6 +576,7 @@ mod tests {
         finished: HashMap<RunId, bool>,
         paused: Vec<RunId>,
         resumed: Vec<RunId>,
+        stopped: Vec<RunId>,
     }
 
     impl FakeRunner {
@@ -429,6 +603,11 @@ mod tests {
 
         fn resume(&mut self, id: RunId) -> Result<(), QueueError> {
             self.resumed.push(id);
+            Ok(())
+        }
+
+        fn stop(&mut self, id: RunId) -> Result<(), QueueError> {
+            self.stopped.push(id);
             Ok(())
         }
     }
@@ -878,5 +1057,176 @@ mod tests {
 
         // One hour later: still not due for a daily job.
         assert!(reloaded.tick(t0 + 3600).is_empty());
+    }
+
+    #[test]
+    fn manual_pause_resume_stop_and_unknown_id() {
+        let jobs = vec![
+            make_job(
+                "heavy-a",
+                ResourceClass::Heavy,
+                false,
+                ScheduleEvery::Weekly,
+                None,
+            ),
+            make_job(
+                "light-a",
+                ResourceClass::Light,
+                false,
+                ScheduleEvery::Daily,
+                None,
+            ),
+        ];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(Some(60.0)),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+
+        sched.tick(100);
+        assert_eq!(
+            sched.manual_pause("heavy-a"),
+            Event::Paused("heavy-a".to_string())
+        );
+        assert_eq!(sched.runner().paused, vec![1]);
+
+        // Cool tick must NOT thermally resume a manually paused job.
+        let events = sched.tick(105);
+        assert!(events.is_empty());
+        assert!(sched.runner().resumed.is_empty());
+
+        // Manual resume while hot (> pause_above_c) stays paused, then next cool tick resumes it.
+        sched.thermal.set(Some(95.0));
+        let hot_resume = sched.manual_resume("heavy-a");
+        assert_eq!(
+            hot_resume,
+            Event::Skipped {
+                id: "heavy-a".to_string(),
+                reason: "too hot (95.0 C)".to_string(),
+            }
+        );
+        assert!(sched.runner().resumed.is_empty());
+
+        sched.thermal.set(Some(70.0));
+        let cool_events = sched.tick(110);
+        assert_eq!(cool_events, vec![Event::Resumed("heavy-a".to_string())]);
+        assert_eq!(sched.runner().resumed, vec![1]);
+
+        // Manual pause + manual resume directly while cool.
+        assert_eq!(
+            sched.manual_pause("light-a"),
+            Event::Paused("light-a".to_string())
+        );
+        assert_eq!(
+            sched.manual_resume("light-a"),
+            Event::Resumed("light-a".to_string())
+        );
+
+        // Stop kills the job and records last_ok = Some(false).
+        assert_eq!(
+            sched.stop("heavy-a"),
+            Event::Finished {
+                id: "heavy-a".to_string(),
+                ok: false,
+            }
+        );
+        assert_eq!(sched.runner().stopped, vec![1]);
+        assert_eq!(sched.state().get("heavy-a").unwrap().last_ok, Some(false));
+
+        // Unknown id emits Skipped.
+        assert_eq!(
+            sched.manual_pause("missing"),
+            Event::Skipped {
+                id: "missing".to_string(),
+                reason: "not running".to_string(),
+            }
+        );
+        assert_eq!(
+            sched.manual_resume("missing"),
+            Event::Skipped {
+                id: "missing".to_string(),
+                reason: "not running".to_string(),
+            }
+        );
+        assert_eq!(
+            sched.stop("missing"),
+            Event::Skipped {
+                id: "missing".to_string(),
+                reason: "not running".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn running_json_round_trip_and_disappears_on_finish() {
+        let dir = TempDir::new().unwrap();
+        let jobs = vec![make_job(
+            "light-a",
+            ResourceClass::Light,
+            false,
+            ScheduleEvery::Daily,
+            None,
+        )];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+
+        sched.tick(500);
+        sched.manual_pause("light-a");
+        sched.save_state(dir.path()).unwrap();
+
+        let running = read_running(dir.path()).unwrap();
+        assert_eq!(
+            running,
+            vec![RunningInfo {
+                id: "light-a".to_string(),
+                started_at: 500,
+                paused: true,
+                manual_paused: true,
+                class: ResourceClass::Light,
+            }]
+        );
+
+        sched.runner.finish(1, true);
+        sched.tick(520);
+        sched.save_state(dir.path()).unwrap();
+        assert!(read_running(dir.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn controls_file_parsing_ignores_bad_lines_and_path_tricks() {
+        let dir = TempDir::new().unwrap();
+        let jobs = vec![make_job(
+            "light-a",
+            ResourceClass::Light,
+            false,
+            ScheduleEvery::Daily,
+            None,
+        )];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+        sched.tick(100);
+
+        let ctrl_path = dir.path().join(CONTROLS_FILE_NAME);
+        fs::write(
+            &ctrl_path,
+            "badline\nunknowncmd light-a\npause ../escape\npause light-a extra\npause light-a\n",
+        )
+        .unwrap();
+
+        let events = apply_controls(&mut sched, dir.path());
+        assert_eq!(events, vec![Event::Paused("light-a".to_string())]);
+        assert!(!ctrl_path.exists());
     }
 }
