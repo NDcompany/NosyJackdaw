@@ -2,17 +2,22 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 
+use crate::dns::lookup::{Limiter, LimiterOptions};
+use crate::dns::run::{run_dns, DEFAULT_CHUNK_SIZE};
+use crate::dns::HickoryBackend;
 use crate::frame::classify::Rules;
 use crate::frame::sources::{common_crawl_source, file_source, past_results_source, FrameIter};
 use crate::frame::{write_frame, FrameError};
-use crate::job::{FrameSource, Job};
+use crate::job::{FrameSource, Job, Stage};
 use crate::queue::sched::{load_state_file, Limits, Scheduler};
 use crate::queue::thermal::SysfsThermal;
 use crate::queue::units::{job_service, queue_service};
@@ -51,6 +56,12 @@ pub enum Commands {
         /// Frame subcommand to run.
         #[command(subcommand)]
         command: FrameCommands,
+    },
+    /// Collect DNS records for a job's target frame.
+    Dns {
+        /// DNS subcommand to run.
+        #[command(subcommand)]
+        command: DnsCommands,
     },
 }
 
@@ -156,6 +167,29 @@ pub enum FrameCommands {
     },
 }
 
+/// Subcommands under `nosyjackdaw dns`.
+#[derive(Debug, Subcommand)]
+pub enum DnsCommands {
+    /// Collect DNS records for hosts in a job's frame dataset.
+    Run {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Maximum number of concurrent in-flight DNS queries.
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        concurrency: usize,
+        /// Maximum number of DNS queries per second.
+        #[arg(long, default_value_t = 100, value_name = "N")]
+        qps: u32,
+        /// Upstream DNS resolver IP address (repeatable).
+        #[arg(long = "resolver", value_name = "IP")]
+        resolver: Vec<IpAddr>,
+    },
+}
+
 /// Execute the parsed CLI command and return the process exit code.
 pub fn run(cli: Cli) -> ExitCode {
     match cli.command {
@@ -196,6 +230,15 @@ pub fn run(cli: Cli) -> ExitCode {
                 sample,
                 n,
             } => frame_preview(&job, &data_dir, &graph, sample, n),
+        },
+        Commands::Dns { command } => match command {
+            DnsCommands::Run {
+                job,
+                data_dir,
+                concurrency,
+                qps,
+                resolver,
+            } => dns_run(&job, &data_dir, concurrency, qps, &resolver),
         },
     }
 }
@@ -545,4 +588,77 @@ fn frame_preview(
     }
 
     ExitCode::SUCCESS
+}
+
+fn dns_run(
+    job_path: &Path,
+    data_dir: &Path,
+    concurrency: usize,
+    qps: u32,
+    resolvers: &[IpAddr],
+) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+
+    if !job.stages.contains(&Stage::Dns) {
+        eprintln!(
+            "error: {}: job stages do not include dns",
+            job_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    let backend = match HickoryBackend::new(resolvers) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let opts = LimiterOptions {
+        max_in_flight: concurrency,
+        qps,
+        ..LimiterOptions::default()
+    };
+    let limiter = match Limiter::new(backend, opts) {
+        Ok(l) => Arc::new(l),
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to build tokio runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let frame_dir = data_dir.join(&job.id).join("frame");
+    let out_dir = data_dir.join(&job.id).join("dns");
+    let now = i64::try_from(now_unix_secs()).unwrap_or(i64::MAX);
+
+    match rt.block_on(run_dns(
+        limiter,
+        &frame_dir,
+        &out_dir,
+        now,
+        DEFAULT_CHUNK_SIZE,
+    )) {
+        Ok(summary) => {
+            println!("rows={} parts={}", summary.rows, summary.parts);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

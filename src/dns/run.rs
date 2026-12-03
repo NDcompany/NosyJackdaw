@@ -1,0 +1,468 @@
+//! Concurrent DNS host collection and Parquet dataset runner.
+
+use std::net::IpAddr;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::store::dataset::{
+    ColType, Column, Dataset, DatasetSummary, DatasetWriter, Row, Schema, Value, WriterOptions,
+};
+
+use super::parse::{parse_dmarc, parse_spf, pick_dmarc, pick_spf};
+use super::{DnsBackend, DnsError, LookupOutcome};
+
+/// Default number of hosts collected per chunk.
+pub const DEFAULT_CHUNK_SIZE: usize = 1000;
+
+/// Collected DNS signals for a single host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRecord {
+    /// Host name queried.
+    pub host: String,
+    /// First SPF TXT record, if present.
+    pub spf: Option<String>,
+    /// Number of SPF TXT records found.
+    pub spf_count: i64,
+    /// Qualifier of the SPF `all` mechanism, if present.
+    pub spf_all: Option<String>,
+    /// First DMARC TXT record, if present.
+    pub dmarc: Option<String>,
+    /// Number of DMARC TXT records found.
+    pub dmarc_count: i64,
+    /// DMARC `p=` policy, lower-cased, if present.
+    pub dmarc_policy: Option<String>,
+    /// MX records as `(preference, exchange)` pairs.
+    pub mx: Vec<(u16, String)>,
+    /// NS host names.
+    pub ns: Vec<String>,
+    /// A and AAAA IP addresses.
+    pub addrs: Vec<IpAddr>,
+    /// Status of the TXT lookup.
+    pub txt_status: String,
+    /// Status of the `_dmarc` TXT lookup.
+    pub dmarc_status: String,
+    /// Status of the MX lookup.
+    pub mx_status: String,
+    /// Status of the NS lookup.
+    pub ns_status: String,
+    /// Status of the address lookup.
+    pub addr_status: String,
+    /// Collection timestamp in unix seconds.
+    pub checked_at: i64,
+}
+
+impl DnsRecord {
+    /// Convert this record into a [`Row`] matching [`dns_schema`].
+    pub fn to_row(&self) -> Result<Row, DnsError> {
+        let mx_json = serde_json::to_string(&self.mx)
+            .map_err(|e| DnsError::Input(format!("failed to serialize mx: {e}")))?;
+        let ns_json = serde_json::to_string(&self.ns)
+            .map_err(|e| DnsError::Input(format!("failed to serialize ns: {e}")))?;
+        let addrs_json = serde_json::to_string(&self.addrs)
+            .map_err(|e| DnsError::Input(format!("failed to serialize addrs: {e}")))?;
+
+        Ok(vec![
+            Value::Str(self.host.clone()),
+            opt_str_val(self.spf.as_deref()),
+            Value::Int(self.spf_count),
+            opt_str_val(self.spf_all.as_deref()),
+            opt_str_val(self.dmarc.as_deref()),
+            Value::Int(self.dmarc_count),
+            opt_str_val(self.dmarc_policy.as_deref()),
+            Value::Str(mx_json),
+            Value::Str(ns_json),
+            Value::Str(addrs_json),
+            Value::Str(self.txt_status.clone()),
+            Value::Str(self.dmarc_status.clone()),
+            Value::Str(self.mx_status.clone()),
+            Value::Str(self.ns_status.clone()),
+            Value::Str(self.addr_status.clone()),
+            Value::Int(self.checked_at),
+        ])
+    }
+}
+
+/// Return the Parquet schema for the `dns` dataset.
+pub fn dns_schema() -> Schema {
+    Schema {
+        columns: vec![
+            col("host", ColType::Str, false),
+            col("spf", ColType::Str, true),
+            col("spf_count", ColType::Int, false),
+            col("spf_all", ColType::Str, true),
+            col("dmarc", ColType::Str, true),
+            col("dmarc_count", ColType::Int, false),
+            col("dmarc_policy", ColType::Str, true),
+            col("mx", ColType::Str, false),
+            col("ns", ColType::Str, false),
+            col("addrs", ColType::Str, false),
+            col("txt_status", ColType::Str, false),
+            col("dmarc_status", ColType::Str, false),
+            col("mx_status", ColType::Str, false),
+            col("ns_status", ColType::Str, false),
+            col("addr_status", ColType::Str, false),
+            col("checked_at", ColType::Int, false),
+        ],
+    }
+}
+
+/// Collect TXT, DMARC, MX, NS, and address records concurrently for one host.
+pub async fn collect_host<B: DnsBackend>(b: &B, host: &str, now: i64) -> DnsRecord {
+    let dmarc_name = format!("_dmarc.{host}");
+    let (txt_res, dmarc_res, mx_res, ns_res, addr_res) = tokio::join!(
+        b.txt(host),
+        b.txt(&dmarc_name),
+        b.mx(host),
+        b.ns(host),
+        b.addrs(host),
+    );
+
+    let txt_status = outcome_status(&txt_res).to_string();
+    let (spf, spf_count, spf_all) = match txt_res {
+        LookupOutcome::Found(txts) => {
+            let (picked, count) = pick_spf(&txts);
+            let all = picked
+                .as_deref()
+                .and_then(|s| parse_spf(s).all)
+                .map(|c| c.to_string());
+            (picked, count as i64, all)
+        }
+        _ => (None, 0, None),
+    };
+
+    let dmarc_status = outcome_status(&dmarc_res).to_string();
+    let (dmarc, dmarc_count, dmarc_policy) = match dmarc_res {
+        LookupOutcome::Found(txts) => {
+            let (picked, count) = pick_dmarc(&txts);
+            let policy = picked.as_deref().and_then(|s| parse_dmarc(s).policy);
+            (picked, count as i64, policy)
+        }
+        _ => (None, 0, None),
+    };
+
+    let mx_status = outcome_status(&mx_res).to_string();
+    let mx = match mx_res {
+        LookupOutcome::Found(records) => records,
+        _ => Vec::new(),
+    };
+
+    let ns_status = outcome_status(&ns_res).to_string();
+    let ns = match ns_res {
+        LookupOutcome::Found(records) => records,
+        _ => Vec::new(),
+    };
+
+    let addr_status = outcome_status(&addr_res).to_string();
+    let addrs = match addr_res {
+        LookupOutcome::Found(records) => records,
+        _ => Vec::new(),
+    };
+
+    DnsRecord {
+        host: host.to_string(),
+        spf,
+        spf_count,
+        spf_all,
+        dmarc,
+        dmarc_count,
+        dmarc_policy,
+        mx,
+        ns,
+        addrs,
+        txt_status,
+        dmarc_status,
+        mx_status,
+        ns_status,
+        addr_status,
+        checked_at: now,
+    }
+}
+
+/// Stream hosts from `frame_dir` in chunks, collect DNS records, and write `out_dir`.
+pub async fn run_dns<B: DnsBackend + 'static>(
+    b: Arc<B>,
+    frame_dir: &Path,
+    out_dir: &Path,
+    now: i64,
+    chunk: usize,
+) -> Result<DatasetSummary, DnsError> {
+    if chunk == 0 {
+        return Err(DnsError::Input(
+            "chunk size must be greater than 0".to_string(),
+        ));
+    }
+
+    if out_dir.join("DONE").is_file() {
+        let existing = Dataset::open(out_dir)?;
+        if let Some(summary) = existing.summary()? {
+            return Ok(summary);
+        }
+    }
+
+    let frame_ds = Dataset::open(frame_dir)?;
+    if !frame_ds.is_done() {
+        return Err(DnsError::Input(format!(
+            "frame dataset at {} is not DONE",
+            frame_dir.display()
+        )));
+    }
+
+    let host_idx = frame_ds
+        .schema()
+        .columns
+        .iter()
+        .position(|c| c.name == "host")
+        .ok_or_else(|| DnsError::Input("frame dataset missing host column".to_string()))?;
+
+    let mut writer = DatasetWriter::create(out_dir, dns_schema(), WriterOptions::default())?;
+    let mut buf = Vec::with_capacity(chunk);
+
+    for row_res in frame_ds.rows()? {
+        let row = row_res?;
+        let host = match row.get(host_idx) {
+            Some(Value::Str(h)) => h.clone(),
+            _ => {
+                return Err(DnsError::Input(
+                    "frame dataset host column must be non-null string".to_string(),
+                ));
+            }
+        };
+        buf.push(host);
+        if buf.len() >= chunk {
+            process_chunk(&b, &mut buf, now, &mut writer).await?;
+        }
+    }
+
+    if !buf.is_empty() {
+        process_chunk(&b, &mut buf, now, &mut writer).await?;
+    }
+
+    Ok(writer.finish()?)
+}
+
+async fn process_chunk<B: DnsBackend + 'static>(
+    b: &Arc<B>,
+    hosts: &mut Vec<String>,
+    now: i64,
+    writer: &mut DatasetWriter,
+) -> Result<(), DnsError> {
+    let mut handles = Vec::with_capacity(hosts.len());
+    for host in hosts.drain(..) {
+        let backend = Arc::clone(b);
+        handles.push(tokio::spawn(async move {
+            collect_host(backend.as_ref(), &host, now).await
+        }));
+    }
+
+    for handle in handles {
+        let rec = handle
+            .await
+            .map_err(|e| DnsError::Input(format!("dns task failed: {e}")))?;
+        writer.append(rec.to_row()?)?;
+    }
+
+    Ok(())
+}
+
+fn outcome_status<T>(outcome: &LookupOutcome<T>) -> &'static str {
+    match outcome {
+        LookupOutcome::Found(_) => "ok",
+        LookupOutcome::NoData => "nodata",
+        LookupOutcome::NxDomain => "nxdomain",
+        LookupOutcome::Timeout => "timeout",
+        LookupOutcome::Failed(_) => "failed",
+    }
+}
+
+fn opt_str_val(val: Option<&str>) -> Value {
+    match val {
+        Some(s) => Value::Str(s.to_string()),
+        None => Value::Null,
+    }
+}
+
+fn col(name: &str, ty: ColType, nullable: bool) -> Column {
+    Column {
+        name: name.to_string(),
+        ty,
+        nullable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use tempfile::tempdir;
+
+    use crate::dns::test_support::FakeBackend;
+    use crate::dns::LookupOutcome;
+    use crate::frame::{write_frame, FrameEntry};
+    use crate::store::dataset::{Dataset, DatasetWriter, Value, WriterOptions};
+
+    use super::{collect_host, dns_schema, run_dns};
+
+    #[tokio::test]
+    async fn collect_host_populated_nxdomain_and_mixed() {
+        let fake = FakeBackend::new();
+        {
+            let mut txt = fake.txt_map.lock().unwrap();
+            txt.insert(
+                "full.example.com".to_string(),
+                LookupOutcome::Found(vec!["v=spf1 include:_spf.google.com ~all".to_string()]),
+            );
+            txt.insert(
+                "_dmarc.full.example.com".to_string(),
+                LookupOutcome::Found(vec!["v=DMARC1; p=reject; rua=mailto:a@b.c".to_string()]),
+            );
+            txt.insert("gone.example.com".to_string(), LookupOutcome::NxDomain);
+            txt.insert(
+                "_dmarc.gone.example.com".to_string(),
+                LookupOutcome::NxDomain,
+            );
+            txt.insert(
+                "mixed.example.com".to_string(),
+                LookupOutcome::Found(vec!["v=spf1 -all".to_string()]),
+            );
+        }
+        {
+            let mut mx = fake.mx_map.lock().unwrap();
+            mx.insert(
+                "full.example.com".to_string(),
+                LookupOutcome::Found(vec![(10, "mx.example.com".to_string())]),
+            );
+            mx.insert("gone.example.com".to_string(), LookupOutcome::NxDomain);
+            mx.insert("mixed.example.com".to_string(), LookupOutcome::NoData);
+        }
+        {
+            let mut ns = fake.ns_map.lock().unwrap();
+            ns.insert(
+                "full.example.com".to_string(),
+                LookupOutcome::Found(vec!["ns1.example.com".to_string()]),
+            );
+            ns.insert("gone.example.com".to_string(), LookupOutcome::NxDomain);
+        }
+        {
+            let mut addrs = fake.addr_map.lock().unwrap();
+            addrs.insert(
+                "full.example.com".to_string(),
+                LookupOutcome::Found(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+            );
+            addrs.insert("gone.example.com".to_string(), LookupOutcome::NxDomain);
+        }
+
+        let full = collect_host(&fake, "full.example.com", 1000).await;
+        assert_eq!(full.txt_status, "ok");
+        assert_eq!(full.dmarc_status, "ok");
+        assert_eq!(full.mx_status, "ok");
+        assert_eq!(full.ns_status, "ok");
+        assert_eq!(full.addr_status, "ok");
+        assert_eq!(full.spf_count, 1);
+        assert_eq!(full.spf_all.as_deref(), Some("~"));
+        assert_eq!(full.dmarc_count, 1);
+        assert_eq!(full.dmarc_policy.as_deref(), Some("reject"));
+        assert_eq!(full.mx, vec![(10, "mx.example.com".to_string())]);
+        assert_eq!(full.ns, vec!["ns1.example.com".to_string()]);
+        assert_eq!(
+            full.addrs,
+            vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        );
+
+        let row = full.to_row().unwrap();
+        assert_eq!(row.len(), dns_schema().columns.len());
+        assert_eq!(row[7], Value::Str("[[10,\"mx.example.com\"]]".to_string()));
+
+        let gone = collect_host(&fake, "gone.example.com", 1000).await;
+        assert_eq!(gone.txt_status, "nxdomain");
+        assert_eq!(gone.dmarc_status, "nxdomain");
+        assert_eq!(gone.mx_status, "nxdomain");
+        assert_eq!(gone.ns_status, "nxdomain");
+        assert_eq!(gone.addr_status, "nxdomain");
+
+        let mixed = collect_host(&fake, "mixed.example.com", 1000).await;
+        assert_eq!(mixed.txt_status, "ok");
+        assert_eq!(mixed.mx_status, "nodata");
+        assert_eq!(mixed.spf_all.as_deref(), Some("-"));
+    }
+
+    #[tokio::test]
+    async fn row_schema_round_trip() {
+        let dir = tempdir().unwrap();
+        let ds_dir = dir.path().join("dns");
+        let fake = FakeBackend::new();
+        fake.txt_map.lock().unwrap().insert(
+            "a.example.com".to_string(),
+            LookupOutcome::Found(vec!["v=spf1 -all".to_string()]),
+        );
+        let rec = collect_host(&fake, "a.example.com", 42).await;
+        let row = rec.to_row().unwrap();
+
+        let mut writer =
+            DatasetWriter::create(&ds_dir, dns_schema(), WriterOptions::default()).unwrap();
+        writer.append(row.clone()).unwrap();
+        writer.finish().unwrap();
+
+        let ds = Dataset::open(&ds_dir).unwrap();
+        let rows: Vec<_> = ds.rows().unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(rows, vec![row]);
+    }
+
+    #[tokio::test]
+    async fn run_dns_chunks_order_not_done_and_idempotent() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let out_dir = dir.path().join("dns");
+
+        let entries: Vec<_> = (0..2500)
+            .map(|i| {
+                Ok(FrameEntry {
+                    host: format!("host-{i:04}.example.com"),
+                    label: None,
+                })
+            })
+            .collect();
+        write_frame(entries.into_iter(), &frame_dir, "test").unwrap();
+
+        let fake = Arc::new(FakeBackend::new());
+        let summary = run_dns(Arc::clone(&fake), &frame_dir, &out_dir, 99, 1000)
+            .await
+            .unwrap();
+        assert_eq!(summary.rows, 2500);
+        let calls_after_first = fake.calls.load(Ordering::SeqCst);
+        assert_eq!(calls_after_first, 2500 * 5);
+
+        let ds = Dataset::open(&out_dir).unwrap();
+        let mut idx = 0;
+        for row_res in ds.rows().unwrap() {
+            let row = row_res.unwrap();
+            assert_eq!(row[0], Value::Str(format!("host-{idx:04}.example.com")));
+            idx += 1;
+        }
+        assert_eq!(idx, 2500);
+
+        let second_summary = run_dns(Arc::clone(&fake), &frame_dir, &out_dir, 100, 1000)
+            .await
+            .unwrap();
+        assert_eq!(second_summary, summary);
+        assert_eq!(fake.calls.load(Ordering::SeqCst), calls_after_first);
+
+        let not_done_frame = dir.path().join("not_done_frame");
+        let _w = DatasetWriter::create(
+            &not_done_frame,
+            crate::frame::frame_schema(),
+            WriterOptions::default(),
+        )
+        .unwrap();
+        let err = run_dns(
+            Arc::clone(&fake),
+            &not_done_frame,
+            &dir.path().join("out2"),
+            100,
+            1000,
+        )
+        .await;
+        assert!(err.is_err());
+    }
+}
