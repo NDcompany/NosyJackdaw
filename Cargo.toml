@@ -19,6 +19,15 @@ shouting-toad = []
 serde = { version = "1.0", features = ["derive"] }
 toml = "1"
 clap = { version = "4", features = ["derive"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = "60"
+arrow-schema = "60"
+sha2 = "0.10"
+flate2 = "1"
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.release]
 opt-level = 3
