@@ -6,6 +6,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use duckdb::types::ValueRef;
@@ -113,6 +114,13 @@ pub struct Table {
     pub truncated: bool,
 }
 
+static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn next_default_spill_dir() -> PathBuf {
+    let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("nosyjackdaw-spill-{}-{n}", std::process::id()))
+}
+
 struct AnalyzerState {
     locked: bool,
     allowed_dirs: Vec<PathBuf>,
@@ -122,6 +130,15 @@ struct AnalyzerState {
 pub struct Analyzer {
     conn: Connection,
     state: Mutex<AnalyzerState>,
+    owned_spill_dir: Option<PathBuf>,
+}
+
+impl Drop for Analyzer {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.owned_spill_dir {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl Analyzer {
@@ -134,9 +151,13 @@ impl Analyzer {
             ));
         }
 
-        let spill_dir = opts
-            .temp_dir
-            .unwrap_or_else(|| std::env::temp_dir().join("nosyjackdaw-duckdb-spill"));
+        let (spill_dir, owned_spill_dir) = match opts.temp_dir {
+            Some(dir) => (dir, None),
+            None => {
+                let dir = next_default_spill_dir();
+                (dir.clone(), Some(dir))
+            }
+        };
         fs::create_dir_all(&spill_dir)?;
 
         let conn = Connection::open_in_memory()?;
@@ -153,6 +174,7 @@ impl Analyzer {
                 locked: false,
                 allowed_dirs: Vec::new(),
             }),
+            owned_spill_dir,
         })
     }
 
@@ -941,5 +963,44 @@ mod tests {
             .export_csv("SELECT id, label FROM big", &big_csv)
             .unwrap();
         assert_eq!(exported, 200_000);
+    }
+
+    #[test]
+    fn default_spill_dirs_are_unique_and_cleaned_on_drop() {
+        let a1 = Analyzer::open(AnalyzeOptions::default()).unwrap();
+        let a2 = Analyzer::open(AnalyzeOptions::default()).unwrap();
+
+        let dir1 = PathBuf::from(
+            &a1.query("SELECT current_setting('temp_directory') AS td", 1)
+                .unwrap()
+                .rows[0][0],
+        );
+        let dir2 = PathBuf::from(
+            &a2.query("SELECT current_setting('temp_directory') AS td", 1)
+                .unwrap()
+                .rows[0][0],
+        );
+
+        assert_ne!(dir1, dir2);
+        assert!(dir1.is_dir());
+        assert!(dir2.is_dir());
+
+        drop(a1);
+        assert!(!dir1.exists());
+        assert!(dir2.is_dir());
+
+        drop(a2);
+        assert!(!dir2.exists());
+
+        let custom_tmp = tempdir().unwrap();
+        let custom_dir = custom_tmp.path().join("caller-spill");
+        let a3 = Analyzer::open(AnalyzeOptions {
+            temp_dir: Some(custom_dir.clone()),
+            ..AnalyzeOptions::default()
+        })
+        .unwrap();
+        assert!(custom_dir.is_dir());
+        drop(a3);
+        assert!(custom_dir.is_dir());
     }
 }
