@@ -1,0 +1,27 @@
+[package]
+name = "nosyjackdaw"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "A research engine that turns website studies into unattended jobs: collect once, answer many questions later."
+authors = ["N&D Co. <contact@ndcompany.in>"]
+repository = "https://github.com/NDcompany/NosyJackdaw"
+license = "AGPL-3.0-or-later"
+readme = "README.md"
+
+[workspace]
+
+[features]
+# Crawling and history go through the ShoutingToad library (path dependency, added in unit 10).
+shouting-toad = []
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+toml = "1"
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
