@@ -1,0 +1,20 @@
+id = "{{id}}"
+owner = "{{owner}}"
+question = "{{question}}"
+resource_class = "light"
+uses_common_crawl = false
+retention_days = 730
+stages = ["frame", "dns"]
+checks = ["spf", "dmarc"]
+
+[frame]
+source = "file"
+path = "frames/sample.txt"
+limit = 10000
+
+[schedule]
+every = "monthly"
+
+[output]
+dir = "results/{{id}}"
+formats = ["parquet", "html"]

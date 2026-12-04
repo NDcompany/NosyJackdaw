@@ -5,8 +5,11 @@ pub mod sources;
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use self::classify::Rules;
+use self::sources::{common_crawl_source, file_source, past_results_source, FrameIter};
+use crate::job::{FrameSource, Job};
 use crate::store::dataset::{
     ColType, Column, DatasetSummary, DatasetWriter, Schema, Value, WriterOptions,
 };
@@ -168,6 +171,50 @@ pub fn write_frame(
         ])?;
     }
     Ok(writer.finish()?)
+}
+
+/// Build a streaming frame source iterator and source label for `job`.
+pub fn build_frame_source(
+    job: &Job,
+    data_dir: &Path,
+    graph: &[PathBuf],
+    sample: Option<u32>,
+) -> Result<(FrameIter, &'static str), FrameError> {
+    match job.frame.source {
+        FrameSource::File => {
+            let path = job
+                .frame
+                .path
+                .as_deref()
+                .ok_or_else(|| FrameError::Input("missing frame.path".to_string()))?;
+            let iter = file_source(Path::new(path), job.frame.limit)?;
+            Ok((iter, "file"))
+        }
+        FrameSource::PastResults => {
+            let past_job = job
+                .frame
+                .job
+                .as_deref()
+                .ok_or_else(|| FrameError::Input("missing frame.job".to_string()))?;
+            let iter = past_results_source(data_dir, past_job, job.frame.limit)?;
+            Ok((iter, "past_results"))
+        }
+        FrameSource::CommonCrawl => {
+            if graph.is_empty() {
+                return Err(FrameError::Input(
+                    "graph file is required when frame.source = \"common_crawl\"".to_string(),
+                ));
+            }
+            let rules_path = job
+                .frame
+                .rules
+                .as_deref()
+                .ok_or_else(|| FrameError::Input("missing frame.rules".to_string()))?;
+            let rules = Rules::load(rules_path)?;
+            let iter = common_crawl_source(graph, rules, job.frame.limit, sample)?;
+            Ok((iter, "common_crawl"))
+        }
+    }
 }
 
 #[cfg(test)]

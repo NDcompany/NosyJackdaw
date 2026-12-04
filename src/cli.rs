@@ -16,10 +16,10 @@ use crate::analyze::{AnalyzeOptions, Analyzer};
 use crate::dns::lookup::{Limiter, LimiterOptions};
 use crate::dns::run::{run_dns, DEFAULT_CHUNK_SIZE};
 use crate::dns::HickoryBackend;
-use crate::frame::classify::Rules;
-use crate::frame::sources::{common_crawl_source, file_source, past_results_source, FrameIter};
-use crate::frame::{write_frame, FrameError};
-use crate::job::{FrameSource, Job, Stage};
+use crate::frame::{build_frame_source, write_frame};
+use crate::job::{Job, Stage};
+use crate::mcp::transport::{serve_http, serve_stdio, DEFAULT_HTTP_ADDR};
+use crate::mcp::McpContext;
 use crate::queue::sched::{apply_controls, load_state_file, read_running, Limits, Scheduler};
 use crate::queue::thermal::SysfsThermal;
 use crate::queue::units::{job_service, queue_service};
@@ -85,6 +85,35 @@ pub enum Commands {
         /// Report subcommand to run.
         #[command(subcommand)]
         command: ReportCommands,
+    },
+    /// Run the Model Context Protocol (MCP) server over stdio or HTTP.
+    Mcp {
+        /// Directory containing job TOML files.
+        #[arg(long, value_name = "DIR")]
+        jobs_dir: PathBuf,
+        /// Directory for queue state, control files, and logs.
+        #[arg(long, value_name = "DIR")]
+        state_dir: PathBuf,
+        /// Base directory where job datasets and outputs are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Directory containing job template TOML files (defaults to <jobs-dir>/../templates).
+        #[arg(long, value_name = "DIR")]
+        templates_dir: Option<PathBuf>,
+        /// Directory containing report specification TOML files (defaults to <jobs-dir>/../reports).
+        #[arg(long, value_name = "DIR")]
+        reports_dir: Option<PathBuf>,
+        /// Serve MCP over HTTP at ADDR instead of stdio (defaults to 127.0.0.1:8787 if omitted).
+        #[arg(
+            long,
+            value_name = "ADDR",
+            num_args = 0..=1,
+            default_missing_value = DEFAULT_HTTP_ADDR
+        )]
+        http: Option<String>,
+        /// Environment variable holding the HTTP bearer token.
+        #[arg(long, default_value = "NOSYJACKDAW_MCP_TOKEN", value_name = "VAR")]
+        token_env: String,
     },
 }
 
@@ -419,6 +448,23 @@ pub fn run(cli: Cli) -> ExitCode {
                 out_dir,
             } => report_build(&report, &analysis_dir, &out_dir),
         },
+        Commands::Mcp {
+            jobs_dir,
+            state_dir,
+            data_dir,
+            templates_dir,
+            reports_dir,
+            http,
+            token_env,
+        } => mcp_run(
+            jobs_dir,
+            state_dir,
+            data_dir,
+            templates_dir,
+            reports_dir,
+            http,
+            &token_env,
+        ),
     }
 }
 
@@ -719,47 +765,52 @@ fn load_valid_job(job_path: &Path) -> Result<Job, ExitCode> {
     Ok(job)
 }
 
-fn build_frame_source(
-    job: &Job,
-    data_dir: &Path,
-    graph: &[PathBuf],
-    sample: Option<u32>,
-) -> Result<(FrameIter, &'static str), FrameError> {
-    match job.frame.source {
-        FrameSource::File => {
-            let path = job
-                .frame
-                .path
-                .as_deref()
-                .ok_or_else(|| FrameError::Input("missing frame.path".to_string()))?;
-            let iter = file_source(Path::new(path), job.frame.limit)?;
-            Ok((iter, "file"))
-        }
-        FrameSource::PastResults => {
-            let past_job = job
-                .frame
-                .job
-                .as_deref()
-                .ok_or_else(|| FrameError::Input("missing frame.job".to_string()))?;
-            let iter = past_results_source(data_dir, past_job, job.frame.limit)?;
-            Ok((iter, "past_results"))
-        }
-        FrameSource::CommonCrawl => {
-            if graph.is_empty() {
-                return Err(FrameError::Input(
-                    "--graph is required when frame.source = \"common_crawl\"".to_string(),
-                ));
-            }
-            let rules_path = job
-                .frame
-                .rules
-                .as_deref()
-                .ok_or_else(|| FrameError::Input("missing frame.rules".to_string()))?;
-            let rules = Rules::load(rules_path)?;
-            let iter = common_crawl_source(graph, rules, job.frame.limit, sample)?;
-            Ok((iter, "common_crawl"))
-        }
+fn sibling_dir(jobs_dir: &Path, name: &str) -> PathBuf {
+    match jobs_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(parent) => parent.join(name),
+        None => jobs_dir.join("..").join(name),
     }
+}
+
+fn mcp_run(
+    jobs_dir: PathBuf,
+    state_dir: PathBuf,
+    data_dir: PathBuf,
+    templates_dir: Option<PathBuf>,
+    reports_dir: Option<PathBuf>,
+    http: Option<String>,
+    token_env: &str,
+) -> ExitCode {
+    let templates_dir = templates_dir.unwrap_or_else(|| sibling_dir(&jobs_dir, "templates"));
+    let reports_dir = reports_dir.unwrap_or_else(|| sibling_dir(&jobs_dir, "reports"));
+    let ctx = McpContext {
+        jobs_dir,
+        state_dir,
+        data_dir,
+        templates_dir,
+        reports_dir,
+    };
+
+    if let Some(addr) = http {
+        let token = match std::env::var(token_env) {
+            Ok(val) if !val.is_empty() => val,
+            _ => {
+                eprintln!("error: missing MCP bearer token in environment variable {token_env}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = serve_http(&ctx, &addr, &token) {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Err(err) = serve_stdio(&ctx) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
 }
 
 fn frame_build(

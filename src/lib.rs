@@ -5,6 +5,7 @@ pub mod cli;
 pub mod dns;
 pub mod frame;
 pub mod job;
+pub mod mcp;
 pub mod net;
 pub mod queue;
 pub mod report;
