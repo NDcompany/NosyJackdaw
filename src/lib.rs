@@ -1,6 +1,7 @@
 //! NosyJackdaw: a research engine for website studies.
 
 pub mod analyze;
+pub mod app;
 pub mod cli;
 pub mod crawl;
 pub mod dns;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NosyJackdaw
+Comment=Research engine for website studies
+Exec=nosyjackdaw-app
+Icon=nosyjackdaw
+Terminal=false
+Categories=Science;Utility;
