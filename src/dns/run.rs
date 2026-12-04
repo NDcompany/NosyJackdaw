@@ -179,12 +179,26 @@ pub async fn collect_host<B: DnsBackend>(b: &B, host: &str, now: i64) -> DnsReco
 }
 
 /// Stream hosts from `frame_dir` in chunks, collect DNS records, and write `out_dir`.
+///
+/// Writes exactly one row per input host in input order, so on resume after a crash it skips
+/// the first `rows_written()` input hosts from already closed parts.
 pub async fn run_dns<B: DnsBackend + 'static>(
     b: Arc<B>,
     frame_dir: &Path,
     out_dir: &Path,
     now: i64,
     chunk: usize,
+) -> Result<DatasetSummary, DnsError> {
+    run_dns_with_writer_opts(b, frame_dir, out_dir, now, chunk, WriterOptions::default()).await
+}
+
+async fn run_dns_with_writer_opts<B: DnsBackend + 'static>(
+    b: Arc<B>,
+    frame_dir: &Path,
+    out_dir: &Path,
+    now: i64,
+    chunk: usize,
+    writer_opts: WriterOptions,
 ) -> Result<DatasetSummary, DnsError> {
     if chunk == 0 {
         return Err(DnsError::Input(
@@ -214,11 +228,15 @@ pub async fn run_dns<B: DnsBackend + 'static>(
         .position(|c| c.name == "host")
         .ok_or_else(|| DnsError::Input("frame dataset missing host column".to_string()))?;
 
-    let mut writer = DatasetWriter::create(out_dir, dns_schema(), WriterOptions::default())?;
+    let mut writer = DatasetWriter::create(out_dir, dns_schema(), writer_opts)?;
+    let skip_rows = writer.rows_written();
     let mut buf = Vec::with_capacity(chunk);
 
-    for row_res in frame_ds.rows()? {
+    for (idx, row_res) in frame_ds.rows()?.enumerate() {
         let row = row_res?;
+        if (idx as u64) < skip_rows {
+            continue;
+        }
         let host = match row.get(host_idx) {
             Some(Value::Str(h)) => h.clone(),
             _ => {
@@ -302,7 +320,34 @@ mod tests {
     use crate::frame::{write_frame, FrameEntry};
     use crate::store::dataset::{Dataset, DatasetWriter, Value, WriterOptions};
 
-    use super::{collect_host, dns_schema, run_dns};
+    use super::{collect_host, dns_schema, run_dns, run_dns_with_writer_opts};
+    use crate::dns::DnsBackend;
+
+    struct CrashOnHostDnsBackend {
+        inner: FakeBackend,
+        crash_host: String,
+    }
+
+    impl DnsBackend for CrashOnHostDnsBackend {
+        async fn txt(&self, name: &str) -> LookupOutcome<Vec<String>> {
+            if name == self.crash_host {
+                panic!("simulated dns crash on {name}");
+            }
+            self.inner.txt(name).await
+        }
+
+        async fn mx(&self, name: &str) -> LookupOutcome<Vec<(u16, String)>> {
+            self.inner.mx(name).await
+        }
+
+        async fn ns(&self, name: &str) -> LookupOutcome<Vec<String>> {
+            self.inner.ns(name).await
+        }
+
+        async fn addrs(&self, name: &str) -> LookupOutcome<Vec<IpAddr>> {
+            self.inner.addrs(name).await
+        }
+    }
 
     #[tokio::test]
     async fn collect_host_populated_nxdomain_and_mixed() {
@@ -464,5 +509,144 @@ mod tests {
         )
         .await;
         assert!(err.is_err());
+    }
+
+    #[tokio::test]
+    async fn run_dns_resumes_after_crash_at_boundary_and_mid_part() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let expected_dir = dir.path().join("expected");
+        let boundary_dir = dir.path().join("boundary");
+        let mid_dir = dir.path().join("mid");
+
+        let entries: Vec<_> = (0..20)
+            .map(|i| {
+                Ok(FrameEntry {
+                    host: format!("host-{i:02}.example.com"),
+                    label: None,
+                })
+            })
+            .collect();
+        write_frame(entries.into_iter(), &frame_dir, "test").unwrap();
+
+        let writer_opts = WriterOptions {
+            batch_rows: 2,
+            rows_per_file: 8,
+        };
+
+        let make_fake = || {
+            let fake = FakeBackend::new();
+            fake.txt_map.lock().unwrap().insert(
+                "host-03.example.com".to_string(),
+                LookupOutcome::Found(vec!["v=spf1 -all".to_string()]),
+            );
+            fake.txt_map.lock().unwrap().insert(
+                "host-14.example.com".to_string(),
+                LookupOutcome::Found(vec!["v=spf1 ~all".to_string()]),
+            );
+            fake
+        };
+
+        let expected_backend = Arc::new(make_fake());
+        let expected_summary = run_dns_with_writer_opts(
+            Arc::clone(&expected_backend),
+            &frame_dir,
+            &expected_dir,
+            500,
+            2,
+            writer_opts,
+        )
+        .await
+        .unwrap();
+        let expected_rows: Vec<_> = Dataset::open(&expected_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(expected_rows.len(), 20);
+
+        // Crash right at part 1 boundary (8 rows closed in part 1, crash on host 8).
+        let boundary_crash = Arc::new(CrashOnHostDnsBackend {
+            inner: make_fake(),
+            crash_host: "host-08.example.com".to_string(),
+        });
+        assert!(run_dns_with_writer_opts(
+            boundary_crash,
+            &frame_dir,
+            &boundary_dir,
+            500,
+            4,
+            writer_opts,
+        )
+        .await
+        .is_err());
+
+        let resume_backend = Arc::new(make_fake());
+        let boundary_summary = run_dns_with_writer_opts(
+            Arc::clone(&resume_backend),
+            &frame_dir,
+            &boundary_dir,
+            500,
+            4,
+            writer_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(boundary_summary, expected_summary);
+        assert_eq!(resume_backend.calls.load(Ordering::SeqCst), 12 * 5);
+        let boundary_rows: Vec<_> = Dataset::open(&boundary_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(boundary_rows, expected_rows);
+
+        // DONE rerun makes zero backend calls.
+        let boundary_done = run_dns_with_writer_opts(
+            Arc::clone(&resume_backend),
+            &frame_dir,
+            &boundary_dir,
+            600,
+            4,
+            writer_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(boundary_done, expected_summary);
+        assert_eq!(resume_backend.calls.load(Ordering::SeqCst), 12 * 5);
+
+        // Crash in the middle of part 2 (8 rows in part 1, 2 buffered/tmp rows discarded).
+        let mid_crash = Arc::new(CrashOnHostDnsBackend {
+            inner: make_fake(),
+            crash_host: "host-10.example.com".to_string(),
+        });
+        assert!(
+            run_dns_with_writer_opts(mid_crash, &frame_dir, &mid_dir, 500, 2, writer_opts)
+                .await
+                .is_err()
+        );
+
+        let resume_mid = Arc::new(make_fake());
+        let mid_summary = run_dns_with_writer_opts(
+            Arc::clone(&resume_mid),
+            &frame_dir,
+            &mid_dir,
+            500,
+            2,
+            writer_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mid_summary, expected_summary);
+        assert_eq!(resume_mid.calls.load(Ordering::SeqCst), 12 * 5);
+        let mid_rows: Vec<_> = Dataset::open(&mid_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(mid_rows, expected_rows);
     }
 }

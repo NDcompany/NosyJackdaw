@@ -4,7 +4,8 @@ use std::fmt;
 use std::path::Path;
 
 use crate::store::dataset::{
-    ColType, Column, Dataset, DatasetSummary, DatasetWriter, Schema, Value, WriterOptions,
+    ColType, Column, Dataset, DatasetSummary, DatasetWriter, HostProgress, Schema, Value,
+    WriterOptions,
 };
 use crate::store::html::HtmlStore;
 use crate::store::StoreError;
@@ -151,7 +152,11 @@ pub fn crawl_dataset_schema() -> Schema {
     }
 }
 
-/// Stream hosts from `frame_dir`, crawl each site sequentially, and write `out_dir`.
+/// Stream hosts from `frame_dir`, crawl each site sequentially in input order, and write `out_dir`.
+///
+/// Writes a variable number of rows per host, records completed input host counts in
+/// `progress.json` after closing parts, and skips completed hosts on resume. Non-`NotAvailable`
+/// backend errors write an `"error"` placeholder row and continue; `NotAvailable` aborts immediately.
 pub fn run_crawl<B: CrawlBackend>(
     b: &B,
     frame_dir: &Path,
@@ -159,6 +164,26 @@ pub fn run_crawl<B: CrawlBackend>(
     html_store_root: &Path,
     opts: &CrawlOptions,
     now: i64,
+) -> Result<DatasetSummary, CrawlError> {
+    run_crawl_with_writer_opts(
+        b,
+        frame_dir,
+        out_dir,
+        html_store_root,
+        opts,
+        now,
+        WriterOptions::default(),
+    )
+}
+
+fn run_crawl_with_writer_opts<B: CrawlBackend>(
+    b: &B,
+    frame_dir: &Path,
+    out_dir: &Path,
+    html_store_root: &Path,
+    opts: &CrawlOptions,
+    now: i64,
+    writer_opts: WriterOptions,
 ) -> Result<DatasetSummary, CrawlError> {
     if out_dir.join("DONE").is_file() {
         let existing = Dataset::open(out_dir)?;
@@ -183,11 +208,15 @@ pub fn run_crawl<B: CrawlBackend>(
         .ok_or_else(|| CrawlError::Input("frame dataset missing host column".to_string()))?;
 
     let html_store = HtmlStore::new(html_store_root);
-    let mut writer =
-        DatasetWriter::create(out_dir, crawl_dataset_schema(), WriterOptions::default())?;
+    let mut writer = DatasetWriter::create(out_dir, crawl_dataset_schema(), writer_opts)?;
+    let (mut progress, hosts_done) = HostProgress::load(out_dir, &writer)?;
 
-    for row_res in frame_ds.rows()? {
+    for (idx, row_res) in frame_ds.rows()?.enumerate() {
         let row = row_res?;
+        let host_num = idx as u64;
+        if host_num < hosts_done {
+            continue;
+        }
         let host = match row.get(host_idx) {
             Some(Value::Str(h)) => h.clone(),
             _ => {
@@ -197,44 +226,70 @@ pub fn run_crawl<B: CrawlBackend>(
             }
         };
 
-        let capture = b.fetch_site(&host, opts)?;
-        if capture.pages.is_empty() {
-            writer.append(vec![
-                Value::Str(capture.host),
-                Value::Str(String::new()),
-                Value::Str("none".to_string()),
-                Value::Null,
-                Value::Null,
-                Value::Str(capture.status),
-                Value::Int(now),
-            ])?;
-            continue;
-        }
+        match b.fetch_site(&host, opts) {
+            Ok(capture) => {
+                if capture.pages.is_empty() {
+                    progress.before_host(&mut writer, host_num, 1)?;
+                    append_placeholder_row(&mut writer, capture.host, capture.status, now)?;
+                    progress.after_host(&mut writer, host_num, 1)?;
+                    continue;
+                }
 
-        let site_host = capture.host;
-        let site_status = capture.status;
-        for page in capture.pages {
-            let html_hash = match page.html {
-                Some(bytes) => Value::Str(html_store.put(&bytes)?),
-                None => Value::Null,
-            };
-            let http_status = match page.http_status {
-                Some(code) => Value::Int(i64::from(code)),
-                None => Value::Null,
-            };
-            writer.append(vec![
-                Value::Str(site_host.clone()),
-                Value::Str(page.url),
-                Value::Str(page.kind),
-                http_status,
-                html_hash,
-                Value::Str(site_status.clone()),
-                Value::Int(now),
-            ])?;
+                let page_count = capture.pages.len();
+                progress.before_host(&mut writer, host_num, page_count)?;
+                let site_host = capture.host;
+                let site_status = capture.status;
+                for page in capture.pages {
+                    let html_hash = match page.html {
+                        Some(bytes) => Value::Str(html_store.put(&bytes)?),
+                        None => Value::Null,
+                    };
+                    let http_status = match page.http_status {
+                        Some(code) => Value::Int(i64::from(code)),
+                        None => Value::Null,
+                    };
+                    writer.append(vec![
+                        Value::Str(site_host.clone()),
+                        Value::Str(page.url),
+                        Value::Str(page.kind),
+                        http_status,
+                        html_hash,
+                        Value::Str(site_status.clone()),
+                        Value::Int(now),
+                    ])?;
+                }
+                progress.after_host(&mut writer, host_num, page_count)?;
+            }
+            Err(err @ CrawlError::NotAvailable(_)) => return Err(err),
+            Err(_) => {
+                progress.before_host(&mut writer, host_num, 1)?;
+                append_placeholder_row(&mut writer, host, "error".to_string(), now)?;
+                progress.after_host(&mut writer, host_num, 1)?;
+            }
         }
     }
 
-    Ok(writer.finish()?)
+    let summary = writer.finish()?;
+    progress.clear();
+    Ok(summary)
+}
+
+fn append_placeholder_row(
+    writer: &mut DatasetWriter,
+    host: String,
+    status: String,
+    now: i64,
+) -> Result<(), CrawlError> {
+    writer.append(vec![
+        Value::Str(host),
+        Value::Str(String::new()),
+        Value::Str("none".to_string()),
+        Value::Null,
+        Value::Null,
+        Value::Str(status),
+        Value::Int(now),
+    ])?;
+    Ok(())
 }
 
 fn col(name: &str, ty: ColType, nullable: bool) -> Column {
@@ -459,5 +514,286 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CrawlError::Input(msg) if msg.contains("not DONE")));
+    }
+
+    struct FaultyCrawlBackend {
+        sites: HashMap<String, SiteCapture>,
+        errors: HashMap<String, fn() -> CrawlError>,
+        crash_host: Option<String>,
+        calls: AtomicUsize,
+    }
+
+    impl FaultyCrawlBackend {
+        fn new(sites: HashMap<String, SiteCapture>) -> Self {
+            Self {
+                sites,
+                errors: HashMap::new(),
+                crash_host: None,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl CrawlBackend for FaultyCrawlBackend {
+        fn fetch_site(&self, host: &str, _opts: &CrawlOptions) -> Result<SiteCapture, CrawlError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.crash_host.as_deref() == Some(host) {
+                panic!("simulated crawl crash on {host}");
+            }
+            if let Some(mk_err) = self.errors.get(host) {
+                return Err(mk_err());
+            }
+            Ok(self
+                .sites
+                .get(host)
+                .cloned()
+                .unwrap_or_else(|| SiteCapture {
+                    host: host.to_string(),
+                    status: "unreachable".to_string(),
+                    pages: Vec::new(),
+                }))
+        }
+    }
+
+    #[test]
+    fn run_crawl_per_host_error_writes_placeholder_and_not_available_aborts() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let html_root = dir.path().join("html");
+        make_frame(&frame_dir, &["a.example", "b.example", "c.example"]);
+
+        let mut sites = HashMap::new();
+        sites.insert(
+            "a.example".to_string(),
+            SiteCapture {
+                host: "a.example".to_string(),
+                status: "ok".to_string(),
+                pages: vec![CapturedPage {
+                    url: "https://a.example/".to_string(),
+                    http_status: Some(200),
+                    html: None,
+                    kind: "homepage".to_string(),
+                }],
+            },
+        );
+        sites.insert(
+            "c.example".to_string(),
+            SiteCapture {
+                host: "c.example".to_string(),
+                status: "ok".to_string(),
+                pages: vec![CapturedPage {
+                    url: "https://c.example/".to_string(),
+                    http_status: Some(200),
+                    html: None,
+                    kind: "homepage".to_string(),
+                }],
+            },
+        );
+
+        let mut backend = FaultyCrawlBackend::new(sites.clone());
+        backend.errors.insert("b.example".to_string(), || {
+            CrawlError::Io(std::io::Error::other("site error"))
+        });
+
+        let out_err_ok = dir.path().join("crawl_err_ok");
+        let summary = run_crawl(
+            &backend,
+            &frame_dir,
+            &out_err_ok,
+            &html_root,
+            &CrawlOptions::default(),
+            1700,
+        )
+        .unwrap();
+        assert_eq!(summary.rows, 3);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 3);
+
+        let rows: Vec<_> = Dataset::open(&out_err_ok)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows[0][0], Value::Str("a.example".to_string()));
+        assert_eq!(rows[0][5], Value::Str("ok".to_string()));
+        assert_eq!(rows[1][0], Value::Str("b.example".to_string()));
+        assert_eq!(rows[1][1], Value::Str(String::new()));
+        assert_eq!(rows[1][2], Value::Str("none".to_string()));
+        assert_eq!(rows[1][3], Value::Null);
+        assert_eq!(rows[1][4], Value::Null);
+        assert_eq!(rows[1][5], Value::Str("error".to_string()));
+        assert_eq!(rows[2][0], Value::Str("c.example".to_string()));
+        assert_eq!(rows[2][5], Value::Str("ok".to_string()));
+
+        // NotAvailable aborts immediately without processing c.example or marking DONE.
+        let mut abort_backend = FaultyCrawlBackend::new(sites);
+        abort_backend.errors.insert("b.example".to_string(), || {
+            CrawlError::NotAvailable("missing".to_string())
+        });
+        let out_abort = dir.path().join("crawl_abort");
+        let err = run_crawl(
+            &abort_backend,
+            &frame_dir,
+            &out_abort,
+            &html_root,
+            &CrawlOptions::default(),
+            1700,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CrawlError::NotAvailable(_)));
+        assert_eq!(abort_backend.calls.load(Ordering::SeqCst), 2);
+        assert!(!out_abort.join("DONE").exists());
+    }
+
+    #[test]
+    fn run_crawl_resumes_after_crash_at_boundary_and_mid_part() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let html_root = dir.path().join("html");
+        let expected_dir = dir.path().join("expected");
+        let boundary_dir = dir.path().join("boundary");
+        let mid_dir = dir.path().join("mid");
+
+        let host_names: Vec<String> = (0..10).map(|i| format!("host-{i:02}.example")).collect();
+        let host_refs: Vec<&str> = host_names.iter().map(String::as_str).collect();
+        make_frame(&frame_dir, &host_refs);
+
+        // 2 pages per host (except host-03 has 0 pages = 1 placeholder row, host-04 has 3 pages).
+        let mut sites = HashMap::new();
+        for (i, h) in host_names.iter().enumerate() {
+            let pages = if i == 3 {
+                Vec::new()
+            } else {
+                let n = if i == 4 { 3 } else { 2 };
+                (0..n)
+                    .map(|p| CapturedPage {
+                        url: format!("https://{h}/p{p}"),
+                        http_status: Some(200),
+                        html: Some(format!("<html>{h}-{p}</html>").into_bytes()),
+                        kind: if p == 0 { "homepage" } else { "key_page" }.to_string(),
+                    })
+                    .collect()
+            };
+            sites.insert(
+                h.clone(),
+                SiteCapture {
+                    host: h.clone(),
+                    status: if pages.is_empty() { "blocked" } else { "ok" }.to_string(),
+                    pages,
+                },
+            );
+        }
+
+        let writer_opts = WriterOptions {
+            batch_rows: 2,
+            rows_per_file: 6,
+        };
+        let opts = CrawlOptions::default();
+
+        let expected_backend = FaultyCrawlBackend::new(sites.clone());
+        let expected_summary = run_crawl_with_writer_opts(
+            &expected_backend,
+            &frame_dir,
+            &expected_dir,
+            &html_root,
+            &opts,
+            1700,
+            writer_opts,
+        )
+        .unwrap();
+        let expected_rows: Vec<_> = Dataset::open(&expected_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        // Hosts 0..3 produce 2 + 2 + 2 = 6 rows, closing part 1 right before host-03.
+        let mut boundary_crash = FaultyCrawlBackend::new(sites.clone());
+        boundary_crash.crash_host = Some("host-03.example".to_string());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_crawl_with_writer_opts(
+                &boundary_crash,
+                &frame_dir,
+                &boundary_dir,
+                &html_root,
+                &opts,
+                1700,
+                writer_opts,
+            )
+        }));
+        assert!(res.is_err());
+
+        let resume_boundary = FaultyCrawlBackend::new(sites.clone());
+        let boundary_summary = run_crawl_with_writer_opts(
+            &resume_boundary,
+            &frame_dir,
+            &boundary_dir,
+            &html_root,
+            &opts,
+            1700,
+            writer_opts,
+        )
+        .unwrap();
+        assert_eq!(boundary_summary, expected_summary);
+        assert_eq!(resume_boundary.calls.load(Ordering::SeqCst), 7);
+        let boundary_rows: Vec<_> = Dataset::open(&boundary_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(boundary_rows, expected_rows);
+
+        // DONE rerun makes zero calls.
+        let done_summary = run_crawl_with_writer_opts(
+            &resume_boundary,
+            &frame_dir,
+            &boundary_dir,
+            &html_root,
+            &opts,
+            1800,
+            writer_opts,
+        )
+        .unwrap();
+        assert_eq!(done_summary, expected_summary);
+        assert_eq!(resume_boundary.calls.load(Ordering::SeqCst), 7);
+
+        // Crash in the middle of part 2 (after host-03 and host-04 wrote 1 + 3 = 4 rows into part 2).
+        let mut mid_crash = FaultyCrawlBackend::new(sites.clone());
+        mid_crash.crash_host = Some("host-05.example".to_string());
+        let res_mid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_crawl_with_writer_opts(
+                &mid_crash,
+                &frame_dir,
+                &mid_dir,
+                &html_root,
+                &opts,
+                1700,
+                writer_opts,
+            )
+        }));
+        assert!(res_mid.is_err());
+
+        let resume_mid = FaultyCrawlBackend::new(sites);
+        let mid_summary = run_crawl_with_writer_opts(
+            &resume_mid,
+            &frame_dir,
+            &mid_dir,
+            &html_root,
+            &opts,
+            1700,
+            writer_opts,
+        )
+        .unwrap();
+        assert_eq!(mid_summary, expected_summary);
+        assert_eq!(resume_mid.calls.load(Ordering::SeqCst), 7);
+        let mid_rows: Vec<_> = Dataset::open(&mid_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(mid_rows, expected_rows);
     }
 }

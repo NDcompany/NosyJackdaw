@@ -191,14 +191,40 @@ impl DatasetWriter {
         Ok(())
     }
 
-    /// Flush buffered rows, close any open part, and write the `DONE` marker.
-    pub fn finish(mut self) -> Result<DatasetSummary, StoreError> {
+    /// Return total rows written across closed parts, the active part, and the buffer.
+    pub fn rows_written(&self) -> u64 {
+        self.total_rows
+    }
+
+    /// Return the number of finalized part files written so far.
+    pub(crate) fn closed_parts(&self) -> u32 {
+        self.total_parts
+    }
+
+    /// Return the number of rows currently buffered or in an unclosed active part.
+    pub(crate) fn pending_part_rows(&self) -> usize {
+        self.active_part.as_ref().map_or(0, |p| p.rows) + self.buffer.len()
+    }
+
+    /// Return the configured maximum rows per part file.
+    pub(crate) fn rows_per_file(&self) -> usize {
+        self.opts.rows_per_file
+    }
+
+    /// Flush buffered rows and close any active part so written rows are durable.
+    pub fn sync_closed(&mut self) -> Result<(), StoreError> {
         if !self.buffer.is_empty() {
             self.flush_buffer()?;
         }
         if self.active_part.is_some() {
             self.close_active_part()?;
         }
+        Ok(())
+    }
+
+    /// Flush buffered rows, close any open part, and write the `DONE` marker.
+    pub fn finish(mut self) -> Result<DatasetSummary, StoreError> {
+        self.sync_closed()?;
 
         let summary = DatasetSummary {
             rows: self.total_rows,
@@ -402,6 +428,89 @@ impl Iterator for RowStream {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct Progress {
+    hosts_done: u64,
+}
+
+/// Tracks completed input hosts across closed part boundaries in `progress.json`.
+pub(crate) struct HostProgress<'a> {
+    dir: &'a Path,
+    last_synced_parts: u32,
+}
+
+impl<'a> HostProgress<'a> {
+    /// Read existing `progress.json` (defaulting to 0) and capture current closed part count.
+    pub(crate) fn load(dir: &'a Path, writer: &DatasetWriter) -> Result<(Self, u64), StoreError> {
+        let hosts_done = read_progress(dir)?;
+        Ok((
+            Self {
+                dir,
+                last_synced_parts: writer.closed_parts(),
+            },
+            hosts_done,
+        ))
+    }
+
+    /// Sync the active part and save progress if adding `rows_needed` would cross a part boundary.
+    pub(crate) fn before_host(
+        &mut self,
+        writer: &mut DatasetWriter,
+        host_num: u64,
+        rows_needed: usize,
+    ) -> Result<(), StoreError> {
+        let pending = writer.pending_part_rows();
+        if rows_needed > 0
+            && pending > 0
+            && pending.saturating_add(rows_needed) > writer.rows_per_file()
+        {
+            writer.sync_closed()?;
+            write_progress(self.dir, host_num)?;
+            self.last_synced_parts = writer.closed_parts();
+        }
+        Ok(())
+    }
+
+    /// Sync any newly rotated part and record `host_num + 1` as durable.
+    pub(crate) fn after_host(
+        &mut self,
+        writer: &mut DatasetWriter,
+        host_num: u64,
+        rows_written: usize,
+    ) -> Result<(), StoreError> {
+        if writer.closed_parts() != self.last_synced_parts {
+            writer.sync_closed()?;
+            write_progress(self.dir, host_num + 1)?;
+            self.last_synced_parts = writer.closed_parts();
+        } else if rows_written == 0
+            && writer.pending_part_rows() == 0
+            && (host_num + 1).is_multiple_of(1000)
+        {
+            write_progress(self.dir, host_num + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Remove `progress.json` once the dataset is marked `DONE`.
+    pub(crate) fn clear(&self) {
+        let _ = fs::remove_file(self.dir.join("progress.json"));
+    }
+}
+
+fn read_progress(dir: &Path) -> Result<u64, StoreError> {
+    let path = dir.join("progress.json");
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let file = File::open(path)?;
+    let progress: Progress = serde_json::from_reader(file)?;
+    Ok(progress.hosts_done)
+}
+
+fn write_progress(dir: &Path, hosts_done: u64) -> Result<(), StoreError> {
+    write_json_atomic(&dir.join("progress.json"), &Progress { hosts_done })
+}
+
 fn read_schema(path: &Path) -> Result<Schema, StoreError> {
     let file = File::open(path)?;
     let schema: Schema = serde_json::from_reader(file)?;
@@ -414,8 +523,10 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), StoreEr
         .and_then(|n| n.to_str())
         .ok_or_else(|| StoreError::Schema("invalid json file path".to_string()))?;
     let tmp_path = path.with_file_name(format!("{file_name}.tmp"));
-    let file = File::create(&tmp_path)?;
-    serde_json::to_writer_pretty(file, value)?;
+    let mut file = File::create(&tmp_path)?;
+    serde_json::to_writer_pretty(&mut file, value)?;
+    file.sync_all()?;
+    drop(file);
     fs::rename(&tmp_path, path)?;
     Ok(())
 }
@@ -791,5 +902,36 @@ mod tests {
         let rg = reader.metadata().row_group(0);
         let comp = rg.column(0).compression();
         assert!(matches!(comp, Compression::ZSTD(_)));
+    }
+
+    #[test]
+    fn rows_written_and_sync_closed_persist_partial_progress() {
+        let dir = tempdir().unwrap();
+        let schema = sample_schema();
+        let opts = WriterOptions {
+            batch_rows: 4,
+            rows_per_file: 10,
+        };
+
+        let mut writer = DatasetWriter::create(dir.path(), schema.clone(), opts).unwrap();
+        assert_eq!(writer.rows_written(), 0);
+        for i in 0..3 {
+            writer.append(make_row(i)).unwrap();
+        }
+        assert_eq!(writer.rows_written(), 3);
+        assert_eq!(writer.closed_parts(), 0);
+
+        writer.sync_closed().unwrap();
+        assert_eq!(writer.closed_parts(), 1);
+        assert_eq!(writer.pending_part_rows(), 0);
+        assert!(dir.path().join("part-000001.parquet").is_file());
+        assert!(!dir.path().join("DONE").is_file());
+        drop(writer);
+
+        let reopened = DatasetWriter::create(dir.path(), schema, opts).unwrap();
+        assert_eq!(reopened.rows_written(), 3);
+        assert_eq!(reopened.closed_parts(), 1);
+        let summary = reopened.finish().unwrap();
+        assert_eq!(summary, DatasetSummary { rows: 3, parts: 1 });
     }
 }

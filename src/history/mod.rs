@@ -4,7 +4,8 @@ use std::fmt;
 use std::path::Path;
 
 use crate::store::dataset::{
-    ColType, Column, Dataset, DatasetSummary, DatasetWriter, Schema, Value, WriterOptions,
+    ColType, Column, Dataset, DatasetSummary, DatasetWriter, HostProgress, Schema, Value,
+    WriterOptions,
 };
 use crate::store::html::HtmlStore;
 use crate::store::StoreError;
@@ -134,7 +135,11 @@ pub fn history_dataset_schema() -> Schema {
     }
 }
 
-/// Stream hosts from `frame_dir`, collect historical captures, and write `out_dir`.
+/// Stream hosts from `frame_dir`, collect historical captures sequentially in input order, and write `out_dir`.
+///
+/// Writes a variable number of rows per host, records completed input host counts in
+/// `progress.json` after closing parts, and skips completed hosts on resume. Non-`NotAvailable`
+/// backend errors write an `"error"` placeholder row and continue; `NotAvailable` aborts immediately.
 pub fn run_history<B: HistoryBackend>(
     b: &B,
     frame_dir: &Path,
@@ -142,6 +147,26 @@ pub fn run_history<B: HistoryBackend>(
     html_store_root: &Path,
     from_year: i32,
     to_year: i32,
+) -> Result<DatasetSummary, HistoryError> {
+    run_history_with_writer_opts(
+        b,
+        frame_dir,
+        out_dir,
+        html_store_root,
+        from_year,
+        to_year,
+        WriterOptions::default(),
+    )
+}
+
+fn run_history_with_writer_opts<B: HistoryBackend>(
+    b: &B,
+    frame_dir: &Path,
+    out_dir: &Path,
+    html_store_root: &Path,
+    from_year: i32,
+    to_year: i32,
+    writer_opts: WriterOptions,
 ) -> Result<DatasetSummary, HistoryError> {
     validate_year_range(from_year, to_year)?;
 
@@ -168,11 +193,15 @@ pub fn run_history<B: HistoryBackend>(
         .ok_or_else(|| HistoryError::Input("frame dataset missing host column".to_string()))?;
 
     let html_store = HtmlStore::new(html_store_root);
-    let mut writer =
-        DatasetWriter::create(out_dir, history_dataset_schema(), WriterOptions::default())?;
+    let mut writer = DatasetWriter::create(out_dir, history_dataset_schema(), writer_opts)?;
+    let (mut progress, hosts_done) = HostProgress::load(out_dir, &writer)?;
 
-    for row_res in frame_ds.rows()? {
+    for (idx, row_res) in frame_ds.rows()?.enumerate() {
         let row = row_res?;
+        let host_num = idx as u64;
+        if host_num < hosts_done {
+            continue;
+        }
         let host = match row.get(host_idx) {
             Some(Value::Str(h)) => h.clone(),
             _ => {
@@ -182,22 +211,43 @@ pub fn run_history<B: HistoryBackend>(
             }
         };
 
-        for cap in b.captures(&host, from_year, to_year)? {
-            let html_hash = match cap.html {
-                Some(bytes) => Value::Str(html_store.put(&bytes)?),
-                None => Value::Null,
-            };
-            writer.append(vec![
-                Value::Str(cap.host),
-                Value::Str(cap.timestamp),
-                Value::Str(cap.url),
-                Value::Str(cap.source),
-                html_hash,
-            ])?;
+        match b.captures(&host, from_year, to_year) {
+            Ok(captures) => {
+                let cap_count = captures.len();
+                progress.before_host(&mut writer, host_num, cap_count)?;
+                for cap in captures {
+                    let html_hash = match cap.html {
+                        Some(bytes) => Value::Str(html_store.put(&bytes)?),
+                        None => Value::Null,
+                    };
+                    writer.append(vec![
+                        Value::Str(cap.host),
+                        Value::Str(cap.timestamp),
+                        Value::Str(cap.url),
+                        Value::Str(cap.source),
+                        html_hash,
+                    ])?;
+                }
+                progress.after_host(&mut writer, host_num, cap_count)?;
+            }
+            Err(err @ HistoryError::NotAvailable(_)) => return Err(err),
+            Err(_) => {
+                progress.before_host(&mut writer, host_num, 1)?;
+                writer.append(vec![
+                    Value::Str(host),
+                    Value::Str(String::new()),
+                    Value::Str(String::new()),
+                    Value::Str("error".to_string()),
+                    Value::Null,
+                ])?;
+                progress.after_host(&mut writer, host_num, 1)?;
+            }
         }
     }
 
-    Ok(writer.finish()?)
+    let summary = writer.finish()?;
+    progress.clear();
+    Ok(summary)
 }
 
 fn col(name: &str, ty: ColType, nullable: bool) -> Column {
@@ -352,5 +402,259 @@ mod tests {
         let summary2 = run_history(&backend, &frame_dir, &out_dir, &html_root, 2020, 2024).unwrap();
         assert_eq!(summary2, summary);
         assert_eq!(backend.call_count(), 2);
+    }
+
+    struct FaultyHistoryBackend {
+        captures: HashMap<String, Vec<Capture>>,
+        errors: HashMap<String, fn() -> HistoryError>,
+        crash_host: Option<String>,
+        calls: AtomicUsize,
+    }
+
+    impl FaultyHistoryBackend {
+        fn new(captures: HashMap<String, Vec<Capture>>) -> Self {
+            Self {
+                captures,
+                errors: HashMap::new(),
+                crash_host: None,
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl HistoryBackend for FaultyHistoryBackend {
+        fn captures(
+            &self,
+            host: &str,
+            _from_year: i32,
+            _to_year: i32,
+        ) -> Result<Vec<Capture>, HistoryError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.crash_host.as_deref() == Some(host) {
+                panic!("simulated history crash on {host}");
+            }
+            if let Some(mk_err) = self.errors.get(host) {
+                return Err(mk_err());
+            }
+            Ok(self.captures.get(host).cloned().unwrap_or_default())
+        }
+    }
+
+    #[test]
+    fn run_history_per_host_error_writes_placeholder_and_not_available_aborts() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let html_root = dir.path().join("html");
+        make_frame(&frame_dir, &["a.example", "b.example", "c.example"]);
+
+        let mut captures = HashMap::new();
+        captures.insert(
+            "a.example".to_string(),
+            vec![Capture {
+                host: "a.example".to_string(),
+                timestamp: "20200101000000".to_string(),
+                url: "https://a.example/".to_string(),
+                source: "wayback".to_string(),
+                html: None,
+            }],
+        );
+        captures.insert(
+            "c.example".to_string(),
+            vec![Capture {
+                host: "c.example".to_string(),
+                timestamp: "20210101000000".to_string(),
+                url: "https://c.example/".to_string(),
+                source: "common_crawl".to_string(),
+                html: None,
+            }],
+        );
+
+        let mut backend = FaultyHistoryBackend::new(captures.clone());
+        backend.errors.insert("b.example".to_string(), || {
+            HistoryError::Io(std::io::Error::other("archive timeout"))
+        });
+
+        let out_err_ok = dir.path().join("history_err_ok");
+        let summary =
+            run_history(&backend, &frame_dir, &out_err_ok, &html_root, 2020, 2024).unwrap();
+        assert_eq!(summary.rows, 3);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 3);
+
+        let rows: Vec<_> = Dataset::open(&out_err_ok)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows[0][0], Value::Str("a.example".to_string()));
+        assert_eq!(rows[1][0], Value::Str("b.example".to_string()));
+        assert_eq!(rows[1][2], Value::Str(String::new()));
+        assert_eq!(rows[1][3], Value::Str("error".to_string()));
+        assert_eq!(rows[1][4], Value::Null);
+        assert_eq!(rows[2][0], Value::Str("c.example".to_string()));
+
+        let mut abort_backend = FaultyHistoryBackend::new(captures);
+        abort_backend.errors.insert("b.example".to_string(), || {
+            HistoryError::NotAvailable("missing".to_string())
+        });
+        let out_abort = dir.path().join("history_abort");
+        let err = run_history(
+            &abort_backend,
+            &frame_dir,
+            &out_abort,
+            &html_root,
+            2020,
+            2024,
+        )
+        .unwrap_err();
+        assert!(matches!(err, HistoryError::NotAvailable(_)));
+        assert_eq!(abort_backend.calls.load(Ordering::SeqCst), 2);
+        assert!(!out_abort.join("DONE").exists());
+    }
+
+    #[test]
+    fn run_history_resumes_after_crash_at_boundary_and_mid_part() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let html_root = dir.path().join("html");
+        let expected_dir = dir.path().join("expected");
+        let boundary_dir = dir.path().join("boundary");
+        let mid_dir = dir.path().join("mid");
+
+        let host_names: Vec<String> = (0..10).map(|i| format!("host-{i:02}.example")).collect();
+        let host_refs: Vec<&str> = host_names.iter().map(String::as_str).collect();
+        make_frame(&frame_dir, &host_refs);
+
+        // Hosts 0..2 produce 2 + 3 = 5 rows (closing part 1 right before host-02).
+        // Host 3 has 0 captures, Host 4 has 2 captures, Host 5 has 2 captures, etc.
+        let mut captures = HashMap::new();
+        for (i, h) in host_names.iter().enumerate() {
+            let count = match i {
+                1 => 3,
+                3 => 0,
+                _ => 2,
+            };
+            let caps = (0..count)
+                .map(|c| Capture {
+                    host: h.clone(),
+                    timestamp: format!("2022010100000{c}"),
+                    url: format!("https://{h}/p{c}"),
+                    source: "wayback".to_string(),
+                    html: Some(format!("<html>{h}-{c}</html>").into_bytes()),
+                })
+                .collect();
+            captures.insert(h.clone(), caps);
+        }
+
+        let writer_opts = WriterOptions {
+            batch_rows: 2,
+            rows_per_file: 5,
+        };
+
+        let expected_backend = FaultyHistoryBackend::new(captures.clone());
+        let expected_summary = run_history_with_writer_opts(
+            &expected_backend,
+            &frame_dir,
+            &expected_dir,
+            &html_root,
+            2020,
+            2024,
+            writer_opts,
+        )
+        .unwrap();
+        let expected_rows: Vec<_> = Dataset::open(&expected_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+
+        // Crash at part 1 boundary (right before host-02).
+        let mut boundary_crash = FaultyHistoryBackend::new(captures.clone());
+        boundary_crash.crash_host = Some("host-02.example".to_string());
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_history_with_writer_opts(
+                &boundary_crash,
+                &frame_dir,
+                &boundary_dir,
+                &html_root,
+                2020,
+                2024,
+                writer_opts,
+            )
+        }));
+        assert!(res.is_err());
+
+        let resume_boundary = FaultyHistoryBackend::new(captures.clone());
+        let boundary_summary = run_history_with_writer_opts(
+            &resume_boundary,
+            &frame_dir,
+            &boundary_dir,
+            &html_root,
+            2020,
+            2024,
+            writer_opts,
+        )
+        .unwrap();
+        assert_eq!(boundary_summary, expected_summary);
+        assert_eq!(resume_boundary.calls.load(Ordering::SeqCst), 8);
+        let boundary_rows: Vec<_> = Dataset::open(&boundary_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(boundary_rows, expected_rows);
+
+        // DONE rerun makes zero backend calls.
+        let done_summary = run_history_with_writer_opts(
+            &resume_boundary,
+            &frame_dir,
+            &boundary_dir,
+            &html_root,
+            2020,
+            2024,
+            writer_opts,
+        )
+        .unwrap();
+        assert_eq!(done_summary, expected_summary);
+        assert_eq!(resume_boundary.calls.load(Ordering::SeqCst), 8);
+
+        // Crash in the middle of part 2 (after host-02 wrote 2 rows into part 2 and host-03 wrote 0).
+        let mut mid_crash = FaultyHistoryBackend::new(captures.clone());
+        mid_crash.crash_host = Some("host-04.example".to_string());
+        let res_mid = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_history_with_writer_opts(
+                &mid_crash,
+                &frame_dir,
+                &mid_dir,
+                &html_root,
+                2020,
+                2024,
+                writer_opts,
+            )
+        }));
+        assert!(res_mid.is_err());
+
+        let resume_mid = FaultyHistoryBackend::new(captures);
+        let mid_summary = run_history_with_writer_opts(
+            &resume_mid,
+            &frame_dir,
+            &mid_dir,
+            &html_root,
+            2020,
+            2024,
+            writer_opts,
+        )
+        .unwrap();
+        assert_eq!(mid_summary, expected_summary);
+        assert_eq!(resume_mid.calls.load(Ordering::SeqCst), 8);
+        let mid_rows: Vec<_> = Dataset::open(&mid_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(mid_rows, expected_rows);
     }
 }

@@ -192,12 +192,26 @@ pub fn record_from_outcome(host: &str, outcome: TlsOutcome, now: i64) -> TlsReco
 }
 
 /// Stream hosts from `frame_dir` in chunks, observe TLS, and write `out_dir`.
+///
+/// Writes exactly one row per input host in input order, so on resume after a crash it skips
+/// the first `rows_written()` input hosts from already closed parts.
 pub async fn run_tls<B: TlsBackend + 'static>(
     b: Arc<B>,
     frame_dir: &Path,
     out_dir: &Path,
     now: i64,
     opts: TlsRunOptions,
+) -> Result<DatasetSummary, TlsError> {
+    run_tls_with_writer_opts(b, frame_dir, out_dir, now, opts, WriterOptions::default()).await
+}
+
+async fn run_tls_with_writer_opts<B: TlsBackend + 'static>(
+    b: Arc<B>,
+    frame_dir: &Path,
+    out_dir: &Path,
+    now: i64,
+    opts: TlsRunOptions,
+    writer_opts: WriterOptions,
 ) -> Result<DatasetSummary, TlsError> {
     if opts.chunk == 0 {
         return Err(TlsError::Input(
@@ -235,11 +249,15 @@ pub async fn run_tls<B: TlsBackend + 'static>(
         .ok_or_else(|| TlsError::Input("frame dataset missing host column".to_string()))?;
 
     let sem = Arc::new(Semaphore::new(opts.max_in_flight));
-    let mut writer = DatasetWriter::create(out_dir, tls_schema(), WriterOptions::default())?;
+    let mut writer = DatasetWriter::create(out_dir, tls_schema(), writer_opts)?;
+    let skip_rows = writer.rows_written();
     let mut buf = Vec::with_capacity(opts.chunk);
 
-    for row_res in frame_ds.rows()? {
+    for (idx, row_res) in frame_ds.rows()?.enumerate() {
         let row = row_res?;
+        if (idx as u64) < skip_rows {
+            continue;
+        }
         let host = match row.get(host_idx) {
             Some(Value::Str(h)) => h.clone(),
             _ => {
@@ -364,7 +382,10 @@ mod tests {
     };
     use crate::tls::connect::{TlsBackend, TlsObservation, TlsOutcome};
 
-    use super::{record_from_outcome, run_tls, tls_schema, TlsRecord, TlsRunOptions};
+    use super::{
+        record_from_outcome, run_tls, run_tls_with_writer_opts, tls_schema, TlsRecord,
+        TlsRunOptions,
+    };
 
     struct FakeBackend {
         outcomes: Mutex<HashMap<String, TlsOutcome>>,
@@ -373,6 +394,7 @@ mod tests {
         in_flight: AtomicUsize,
         max_in_flight_seen: AtomicUsize,
         delay: Duration,
+        crash_host: Option<String>,
     }
 
     impl FakeBackend {
@@ -384,12 +406,16 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 max_in_flight_seen: AtomicUsize::new(0),
                 delay: Duration::ZERO,
+                crash_host: None,
             }
         }
     }
 
     impl TlsBackend for FakeBackend {
         async fn observe(&self, host: &str, _port: u16) -> TlsOutcome {
+            if self.crash_host.as_deref() == Some(host) {
+                panic!("simulated tls crash on {host}");
+            }
             self.total_calls.fetch_add(1, Ordering::SeqCst);
             {
                 let mut counts = self.calls_per_host.lock().unwrap();
@@ -597,5 +623,143 @@ mod tests {
         for (row, rec) in rows.iter().zip(records.iter()) {
             assert_eq!(row, &rec.to_row().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn run_tls_resumes_after_crash_at_boundary_and_mid_part() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let expected_dir = dir.path().join("expected");
+        let boundary_dir = dir.path().join("boundary");
+        let mid_dir = dir.path().join("mid");
+
+        let hosts: Vec<String> = (0..20).map(|i| format!("host-{i:02}.example")).collect();
+        write_frame_dataset(&frame_dir, &hosts, true);
+
+        let writer_opts = WriterOptions {
+            batch_rows: 2,
+            rows_per_file: 8,
+        };
+        let make_backend = |crash_host: Option<&str>| {
+            let mut b = FakeBackend::new();
+            b.crash_host = crash_host.map(str::to_string);
+            b.outcomes
+                .lock()
+                .unwrap()
+                .insert("host-02.example".to_string(), TlsOutcome::Timeout);
+            b.outcomes.lock().unwrap().insert(
+                "host-13.example".to_string(),
+                TlsOutcome::Failed("reset".to_string()),
+            );
+            Arc::new(b)
+        };
+
+        let expected_opts = TlsRunOptions {
+            max_in_flight: 4,
+            qps: 100_000,
+            port: 443,
+            chunk: 2,
+        };
+        let expected_summary = run_tls_with_writer_opts(
+            make_backend(None),
+            &frame_dir,
+            &expected_dir,
+            500,
+            expected_opts,
+            writer_opts,
+        )
+        .await
+        .unwrap();
+        let expected_rows: Vec<_> = Dataset::open(&expected_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(expected_rows.len(), 20);
+
+        // Crash at part 1 boundary (8 rows closed, crash on host 8).
+        let boundary_opts = TlsRunOptions {
+            chunk: 4,
+            ..expected_opts
+        };
+        assert!(run_tls_with_writer_opts(
+            make_backend(Some("host-08.example")),
+            &frame_dir,
+            &boundary_dir,
+            500,
+            boundary_opts,
+            writer_opts,
+        )
+        .await
+        .is_err());
+
+        let resume_boundary = make_backend(None);
+        let boundary_summary = run_tls_with_writer_opts(
+            Arc::clone(&resume_boundary),
+            &frame_dir,
+            &boundary_dir,
+            500,
+            boundary_opts,
+            writer_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(boundary_summary, expected_summary);
+        assert_eq!(resume_boundary.total_calls.load(Ordering::SeqCst), 12);
+        let boundary_rows: Vec<_> = Dataset::open(&boundary_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(boundary_rows, expected_rows);
+
+        // DONE rerun makes zero backend calls.
+        let done_summary = run_tls_with_writer_opts(
+            Arc::clone(&resume_boundary),
+            &frame_dir,
+            &boundary_dir,
+            600,
+            boundary_opts,
+            writer_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done_summary, expected_summary);
+        assert_eq!(resume_boundary.total_calls.load(Ordering::SeqCst), 12);
+
+        // Crash in the middle of part 2 (8 rows in part 1, 2 unclosed rows discarded).
+        assert!(run_tls_with_writer_opts(
+            make_backend(Some("host-10.example")),
+            &frame_dir,
+            &mid_dir,
+            500,
+            expected_opts,
+            writer_opts,
+        )
+        .await
+        .is_err());
+
+        let resume_mid = make_backend(None);
+        let mid_summary = run_tls_with_writer_opts(
+            Arc::clone(&resume_mid),
+            &frame_dir,
+            &mid_dir,
+            500,
+            expected_opts,
+            writer_opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mid_summary, expected_summary);
+        assert_eq!(resume_mid.total_calls.load(Ordering::SeqCst), 12);
+        let mid_rows: Vec<_> = Dataset::open(&mid_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(mid_rows, expected_rows);
     }
 }
