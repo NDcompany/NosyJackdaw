@@ -2,8 +2,10 @@
 
 pub mod analyze;
 pub mod cli;
+pub mod crawl;
 pub mod dns;
 pub mod frame;
+pub mod history;
 pub mod job;
 pub mod mcp;
 pub mod net;

@@ -13,10 +13,15 @@ use clap::{Parser, Subcommand};
 
 use crate::analyze::study::{is_kebab_id, run_study, Study, StudyStage};
 use crate::analyze::{AnalyzeOptions, Analyzer};
+#[cfg(feature = "shouting-toad")]
+use crate::crawl::{run_crawl, CrawlError, CrawlOptions, NullBackend};
 use crate::dns::lookup::{Limiter, LimiterOptions};
 use crate::dns::run::{run_dns, DEFAULT_CHUNK_SIZE};
 use crate::dns::HickoryBackend;
 use crate::frame::{build_frame_source, write_frame};
+use crate::history::validate_year_range;
+#[cfg(feature = "shouting-toad")]
+use crate::history::{run_history, HistoryError, NullHistoryBackend};
 use crate::job::{Job, Stage};
 use crate::mcp::transport::{serve_http, serve_stdio, DEFAULT_HTTP_ADDR};
 use crate::mcp::McpContext;
@@ -73,6 +78,18 @@ pub enum Commands {
         /// TLS subcommand to run.
         #[command(subcommand)]
         command: TlsCommands,
+    },
+    /// Crawl homepages and key pages for a job's target frame.
+    Crawl {
+        /// Crawl subcommand to run.
+        #[command(subcommand)]
+        command: CrawlCommands,
+    },
+    /// Collect historical archive captures for a job's target frame.
+    History {
+        /// History subcommand to run.
+        #[command(subcommand)]
+        command: HistoryCommands,
     },
     /// Run DuckDB studies and queries over collected datasets.
     Analyze {
@@ -304,6 +321,43 @@ pub enum TlsCommands {
     },
 }
 
+/// Subcommands under `nosyjackdaw crawl`.
+#[derive(Debug, Subcommand)]
+pub enum CrawlCommands {
+    /// Crawl homepages and key pages for hosts in a job's frame dataset.
+    Run {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Maximum number of pages to fetch per host.
+        #[arg(long, default_value_t = 5, value_name = "N")]
+        max_pages: usize,
+    },
+}
+
+/// Subcommands under `nosyjackdaw history`.
+#[derive(Debug, Subcommand)]
+pub enum HistoryCommands {
+    /// Collect historical page captures for hosts in a job's frame dataset.
+    Run {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Start year (inclusive, 1996 to 2100).
+        #[arg(long, value_name = "Y")]
+        from_year: i32,
+        /// End year (inclusive, 1996 to 2100).
+        #[arg(long, value_name = "Y")]
+        to_year: i32,
+    },
+}
+
 /// Subcommands under `nosyjackdaw analyze`.
 #[derive(Debug, Subcommand)]
 pub enum AnalyzeCommands {
@@ -425,6 +479,21 @@ pub fn run(cli: Cli) -> ExitCode {
                 qps,
                 port,
             } => tls_run(&job, &data_dir, concurrency, qps, port),
+        },
+        Commands::Crawl { command } => match command {
+            CrawlCommands::Run {
+                job,
+                data_dir,
+                max_pages,
+            } => crawl_run(&job, &data_dir, max_pages),
+        },
+        Commands::History { command } => match command {
+            HistoryCommands::Run {
+                job,
+                data_dir,
+                from_year,
+                to_year,
+            } => history_run(&job, &data_dir, from_year, to_year),
         },
         Commands::Analyze { command } => match command {
             AnalyzeCommands::Run {
@@ -1006,6 +1075,109 @@ fn tls_run(job_path: &Path, data_dir: &Path, concurrency: usize, qps: u32, port:
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn crawl_run(job_path: &Path, data_dir: &Path, max_pages: usize) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+
+    if !job.stages.contains(&Stage::Homepage) && !job.stages.contains(&Stage::KeyPages) {
+        eprintln!(
+            "error: {}: job stages do not include homepage or key_pages",
+            job_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(not(feature = "shouting-toad"))]
+    {
+        let _ = (data_dir, max_pages);
+        eprintln!("crawl is not available in this build: build with --features shouting-toad");
+        ExitCode::from(2)
+    }
+
+    #[cfg(feature = "shouting-toad")]
+    {
+        let frame_dir = data_dir.join(&job.id).join("frame");
+        let out_dir = data_dir.join(&job.id).join("crawl");
+        let html_root = data_dir.join("html");
+        let now = i64::try_from(now_unix_secs()).unwrap_or(i64::MAX);
+        let opts = CrawlOptions {
+            max_pages,
+            ..CrawlOptions::default()
+        };
+
+        match run_crawl(&NullBackend, &frame_dir, &out_dir, &html_root, &opts, now) {
+            Ok(summary) => {
+                println!("rows={} parts={}", summary.rows, summary.parts);
+                ExitCode::SUCCESS
+            }
+            Err(CrawlError::NotAvailable(_)) => {
+                eprintln!("the ShoutingToad adapter is not wired yet");
+                ExitCode::from(2)
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+fn history_run(job_path: &Path, data_dir: &Path, from_year: i32, to_year: i32) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+
+    if !job.stages.contains(&Stage::History) {
+        eprintln!(
+            "error: {}: job stages do not include history",
+            job_path.display()
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if let Err(err) = validate_year_range(from_year, to_year) {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    #[cfg(not(feature = "shouting-toad"))]
+    {
+        let _ = data_dir;
+        eprintln!("history is not available in this build: build with --features shouting-toad");
+        ExitCode::from(2)
+    }
+
+    #[cfg(feature = "shouting-toad")]
+    {
+        let frame_dir = data_dir.join(&job.id).join("frame");
+        let out_dir = data_dir.join(&job.id).join("history");
+        let html_root = data_dir.join("html");
+
+        match run_history(
+            &NullHistoryBackend,
+            &frame_dir,
+            &out_dir,
+            &html_root,
+            from_year,
+            to_year,
+        ) {
+            Ok(summary) => {
+                println!("rows={} parts={}", summary.rows, summary.parts);
+                ExitCode::SUCCESS
+            }
+            Err(HistoryError::NotAvailable(_)) => {
+                eprintln!("the ShoutingToad adapter is not wired yet");
+                ExitCode::from(2)
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
         }
     }
 }

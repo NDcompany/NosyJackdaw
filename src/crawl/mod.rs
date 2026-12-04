@@ -1,0 +1,463 @@
+//! Crawl backend trait, options, and Parquet dataset runner.
+
+use std::fmt;
+use std::path::Path;
+
+use crate::store::dataset::{
+    ColType, Column, Dataset, DatasetSummary, DatasetWriter, Schema, Value, WriterOptions,
+};
+use crate::store::html::HtmlStore;
+use crate::store::StoreError;
+
+/// Default maximum number of pages fetched per host.
+pub const DEFAULT_MAX_PAGES: usize = 5;
+
+/// Default per-site crawl timeout in seconds.
+pub const DEFAULT_TIMEOUT_SECS: u64 = 20;
+
+/// Options controlling a single-site crawl.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrawlOptions {
+    /// Maximum number of pages to fetch per host.
+    pub max_pages: usize,
+    /// Per-site timeout in seconds.
+    pub timeout_secs: u64,
+}
+
+impl Default for CrawlOptions {
+    fn default() -> Self {
+        Self {
+            max_pages: DEFAULT_MAX_PAGES,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+        }
+    }
+}
+
+impl CrawlOptions {
+    /// Create crawl options with the given page limit and timeout.
+    pub fn new(max_pages: usize, timeout_secs: u64) -> Self {
+        Self {
+            max_pages,
+            timeout_secs,
+        }
+    }
+
+    /// Return whether robots.txt rules are respected (always true).
+    pub fn respects_robots(&self) -> bool {
+        true
+    }
+}
+
+/// Single page captured during a site crawl.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedPage {
+    /// URL that was fetched.
+    pub url: String,
+    /// HTTP status code returned, if any.
+    pub http_status: Option<u16>,
+    /// Raw HTML response bytes, if any.
+    pub html: Option<Vec<u8>>,
+    /// Page kind, such as `homepage` or `key_page`.
+    pub kind: String,
+}
+
+/// Result of crawling a single host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SiteCapture {
+    /// Host name that was crawled.
+    pub host: String,
+    /// Site outcome status: `ok`, `blocked`, `unreachable`, or `error`.
+    pub status: String,
+    /// Pages captured for this host.
+    pub pages: Vec<CapturedPage>,
+}
+
+/// Errors returned by crawl backends and dataset collection.
+#[derive(Debug)]
+pub enum CrawlError {
+    /// Crawl backend is not compiled or wired in this build.
+    NotAvailable(String),
+    /// Filesystem or network I/O error.
+    Io(std::io::Error),
+    /// Dataset or HTML store error.
+    Store(StoreError),
+    /// Invalid input or incomplete prerequisite dataset.
+    Input(String),
+}
+
+impl fmt::Display for CrawlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CrawlError::NotAvailable(msg) => write!(f, "crawl not available: {msg}"),
+            CrawlError::Io(e) => write!(f, "io error: {e}"),
+            CrawlError::Store(e) => write!(f, "store error: {e}"),
+            CrawlError::Input(msg) => write!(f, "input error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CrawlError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            CrawlError::Io(e) => Some(e),
+            CrawlError::Store(e) => Some(e),
+            CrawlError::NotAvailable(_) | CrawlError::Input(_) => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for CrawlError {
+    fn from(err: std::io::Error) -> Self {
+        CrawlError::Io(err)
+    }
+}
+
+impl From<StoreError> for CrawlError {
+    fn from(err: StoreError) -> Self {
+        CrawlError::Store(err)
+    }
+}
+
+/// Synchronous single-site crawl backend.
+pub trait CrawlBackend: Send + Sync {
+    /// Fetch pages for `host` using `opts`.
+    fn fetch_site(&self, host: &str, opts: &CrawlOptions) -> Result<SiteCapture, CrawlError>;
+}
+
+/// Placeholder crawl backend used when ShoutingToad is not wired.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NullBackend;
+
+impl CrawlBackend for NullBackend {
+    fn fetch_site(&self, _host: &str, _opts: &CrawlOptions) -> Result<SiteCapture, CrawlError> {
+        Err(CrawlError::NotAvailable(
+            "build with --features shouting-toad".to_string(),
+        ))
+    }
+}
+
+/// Return the Parquet schema for the `crawl` dataset.
+pub fn crawl_dataset_schema() -> Schema {
+    Schema {
+        columns: vec![
+            col("host", ColType::Str, false),
+            col("url", ColType::Str, false),
+            col("kind", ColType::Str, false),
+            col("http_status", ColType::Int, true),
+            col("html_hash", ColType::Str, true),
+            col("status", ColType::Str, false),
+            col("checked_at", ColType::Int, false),
+        ],
+    }
+}
+
+/// Stream hosts from `frame_dir`, crawl each site sequentially, and write `out_dir`.
+pub fn run_crawl<B: CrawlBackend>(
+    b: &B,
+    frame_dir: &Path,
+    out_dir: &Path,
+    html_store_root: &Path,
+    opts: &CrawlOptions,
+    now: i64,
+) -> Result<DatasetSummary, CrawlError> {
+    if out_dir.join("DONE").is_file() {
+        let existing = Dataset::open(out_dir)?;
+        if let Some(summary) = existing.summary()? {
+            return Ok(summary);
+        }
+    }
+
+    let frame_ds = Dataset::open(frame_dir)?;
+    if !frame_ds.is_done() {
+        return Err(CrawlError::Input(format!(
+            "frame dataset at {} is not DONE",
+            frame_dir.display()
+        )));
+    }
+
+    let host_idx = frame_ds
+        .schema()
+        .columns
+        .iter()
+        .position(|c| c.name == "host")
+        .ok_or_else(|| CrawlError::Input("frame dataset missing host column".to_string()))?;
+
+    let html_store = HtmlStore::new(html_store_root);
+    let mut writer =
+        DatasetWriter::create(out_dir, crawl_dataset_schema(), WriterOptions::default())?;
+
+    for row_res in frame_ds.rows()? {
+        let row = row_res?;
+        let host = match row.get(host_idx) {
+            Some(Value::Str(h)) => h.clone(),
+            _ => {
+                return Err(CrawlError::Input(
+                    "frame dataset host column must be non-null string".to_string(),
+                ));
+            }
+        };
+
+        let capture = b.fetch_site(&host, opts)?;
+        if capture.pages.is_empty() {
+            writer.append(vec![
+                Value::Str(capture.host),
+                Value::Str(String::new()),
+                Value::Str("none".to_string()),
+                Value::Null,
+                Value::Null,
+                Value::Str(capture.status),
+                Value::Int(now),
+            ])?;
+            continue;
+        }
+
+        let site_host = capture.host;
+        let site_status = capture.status;
+        for page in capture.pages {
+            let html_hash = match page.html {
+                Some(bytes) => Value::Str(html_store.put(&bytes)?),
+                None => Value::Null,
+            };
+            let http_status = match page.http_status {
+                Some(code) => Value::Int(i64::from(code)),
+                None => Value::Null,
+            };
+            writer.append(vec![
+                Value::Str(site_host.clone()),
+                Value::Str(page.url),
+                Value::Str(page.kind),
+                http_status,
+                html_hash,
+                Value::Str(site_status.clone()),
+                Value::Int(now),
+            ])?;
+        }
+    }
+
+    Ok(writer.finish()?)
+}
+
+fn col(name: &str, ty: ColType, nullable: bool) -> Column {
+    Column {
+        name: name.to_string(),
+        ty,
+        nullable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tempfile::tempdir;
+
+    use crate::frame::{write_frame, FrameEntry};
+    use crate::store::dataset::{Dataset, DatasetWriter, Value, WriterOptions};
+
+    use super::*;
+
+    struct FakeBackend {
+        sites: HashMap<String, SiteCapture>,
+        calls: AtomicUsize,
+    }
+
+    impl FakeBackend {
+        fn new(sites: HashMap<String, SiteCapture>) -> Self {
+            Self {
+                sites,
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl CrawlBackend for FakeBackend {
+        fn fetch_site(&self, host: &str, _opts: &CrawlOptions) -> Result<SiteCapture, CrawlError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self
+                .sites
+                .get(host)
+                .cloned()
+                .unwrap_or_else(|| SiteCapture {
+                    host: host.to_string(),
+                    status: "unreachable".to_string(),
+                    pages: Vec::new(),
+                }))
+        }
+    }
+
+    fn make_frame(dir: &Path, hosts: &[&str]) {
+        let entries = hosts
+            .iter()
+            .map(|h| {
+                Ok(FrameEntry {
+                    host: (*h).to_string(),
+                    label: None,
+                })
+            })
+            .collect::<Vec<_>>();
+        write_frame(entries.into_iter(), dir, "test").unwrap();
+    }
+
+    #[test]
+    fn crawl_options_always_respect_robots() {
+        let default_opts = CrawlOptions::default();
+        assert_eq!(default_opts.max_pages, 5);
+        assert_eq!(default_opts.timeout_secs, 20);
+        assert!(default_opts.respects_robots());
+
+        let custom_opts = CrawlOptions::new(12, 45);
+        assert_eq!(custom_opts.max_pages, 12);
+        assert_eq!(custom_opts.timeout_secs, 45);
+        assert!(custom_opts.respects_robots());
+    }
+
+    #[test]
+    fn null_backend_returns_not_available() {
+        let err = NullBackend
+            .fetch_site("example.com", &CrawlOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, CrawlError::NotAvailable(msg) if msg.contains("shouting-toad")));
+    }
+
+    #[test]
+    fn run_crawl_writes_rows_dedups_html_and_skips_done() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let out_dir = dir.path().join("crawl");
+        let html_root = dir.path().join("html");
+
+        make_frame(&frame_dir, &["a.example", "b.example", "c.example"]);
+
+        let shared_html = b"<html><body>shared</body></html>".to_vec();
+        let mut sites = HashMap::new();
+        sites.insert(
+            "a.example".to_string(),
+            SiteCapture {
+                host: "a.example".to_string(),
+                status: "ok".to_string(),
+                pages: vec![
+                    CapturedPage {
+                        url: "https://a.example/".to_string(),
+                        http_status: Some(200),
+                        html: Some(shared_html.clone()),
+                        kind: "homepage".to_string(),
+                    },
+                    CapturedPage {
+                        url: "https://a.example/about".to_string(),
+                        http_status: Some(200),
+                        html: Some(shared_html.clone()),
+                        kind: "key_page".to_string(),
+                    },
+                ],
+            },
+        );
+        sites.insert(
+            "b.example".to_string(),
+            SiteCapture {
+                host: "b.example".to_string(),
+                status: "blocked".to_string(),
+                pages: Vec::new(),
+            },
+        );
+        sites.insert(
+            "c.example".to_string(),
+            SiteCapture {
+                host: "c.example".to_string(),
+                status: "error".to_string(),
+                pages: vec![CapturedPage {
+                    url: "https://c.example/".to_string(),
+                    http_status: Some(503),
+                    html: None,
+                    kind: "homepage".to_string(),
+                }],
+            },
+        );
+
+        let backend = FakeBackend::new(sites);
+        let opts = CrawlOptions::default();
+        let summary = run_crawl(&backend, &frame_dir, &out_dir, &html_root, &opts, 1700).unwrap();
+        assert_eq!(summary.rows, 4);
+        assert_eq!(backend.call_count(), 3);
+        assert!(out_dir.join("DONE").is_file());
+
+        let ds = Dataset::open(&out_dir).unwrap();
+        let rows: Vec<_> = ds.rows().unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(rows.len(), 4);
+
+        // First two rows share the same HTML blob.
+        assert_eq!(rows[0][0], Value::Str("a.example".to_string()));
+        assert_eq!(rows[0][1], Value::Str("https://a.example/".to_string()));
+        assert_eq!(rows[0][2], Value::Str("homepage".to_string()));
+        assert_eq!(rows[0][3], Value::Int(200));
+        assert_eq!(rows[0][5], Value::Str("ok".to_string()));
+        assert_eq!(rows[0][6], Value::Int(1700));
+        assert_eq!(rows[0][4], rows[1][4]);
+
+        let hash = match &rows[0][4] {
+            Value::Str(h) => h.clone(),
+            other => panic!("expected html_hash string, got {other:?}"),
+        };
+        let store = HtmlStore::new(&html_root);
+        assert_eq!(store.get(&hash).unwrap(), shared_html);
+
+        // Count total blob files in html_root: only 1 distinct blob stored.
+        let shard_entries: Vec<_> = std::fs::read_dir(html_root.join(&hash[0..2]))
+            .unwrap()
+            .collect();
+        assert_eq!(shard_entries.len(), 1);
+
+        // Host with no pages gets a placeholder row.
+        assert_eq!(rows[2][0], Value::Str("b.example".to_string()));
+        assert_eq!(rows[2][1], Value::Str(String::new()));
+        assert_eq!(rows[2][2], Value::Str("none".to_string()));
+        assert_eq!(rows[2][3], Value::Null);
+        assert_eq!(rows[2][4], Value::Null);
+        assert_eq!(rows[2][5], Value::Str("blocked".to_string()));
+
+        // Host with null HTML keeps null html_hash.
+        assert_eq!(rows[3][0], Value::Str("c.example".to_string()));
+        assert_eq!(rows[3][3], Value::Int(503));
+        assert_eq!(rows[3][4], Value::Null);
+        assert_eq!(rows[3][5], Value::Str("error".to_string()));
+
+        // DONE rerun makes zero backend calls.
+        let summary2 = run_crawl(&backend, &frame_dir, &out_dir, &html_root, &opts, 1800).unwrap();
+        assert_eq!(summary2, summary);
+        assert_eq!(backend.call_count(), 3);
+    }
+
+    #[test]
+    fn run_crawl_errors_on_not_done_frame() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let out_dir = dir.path().join("crawl");
+        let html_root = dir.path().join("html");
+
+        let schema = Schema {
+            columns: vec![col("host", ColType::Str, false)],
+        };
+        let mut writer =
+            DatasetWriter::create(&frame_dir, schema, WriterOptions::default()).unwrap();
+        writer
+            .append(vec![Value::Str("a.example".to_string())])
+            .unwrap();
+        drop(writer);
+
+        let backend = FakeBackend::new(HashMap::new());
+        let err = run_crawl(
+            &backend,
+            &frame_dir,
+            &out_dir,
+            &html_root,
+            &CrawlOptions::default(),
+            1700,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CrawlError::Input(msg) if msg.contains("not DONE")));
+    }
+}
