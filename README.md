@@ -7,3 +7,5 @@ A free, open-source (AGPL-3.0) research engine by N&D Co. You describe a study o
 Status: early development. Not released.
 
 Build the desktop app with `cargo build --release --features gui --bin nosyjackdaw-app`.
+
+`crawl run` and `history run` run the ShoutingToad binary: set `SHOUTING_TOAD_BIN` to its path or put `shouting-toad` on `PATH`. Robots.txt is always obeyed.

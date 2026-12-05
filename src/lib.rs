@@ -12,5 +12,6 @@ pub mod mcp;
 pub mod net;
 pub mod queue;
 pub mod report;
+pub mod st;
 pub mod store;
 pub mod tls;

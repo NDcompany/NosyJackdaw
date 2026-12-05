@@ -62,6 +62,7 @@ fn cli_crawl_run_requires_stage_and_reports_unavailable() {
     write_done_frame(&data_dir, "crawl-job");
 
     let out_valid = Command::new(bin)
+        .env("SHOUTING_TOAD_BIN", "/nonexistent/shouting-toad")
         .args(["crawl", "run"])
         .arg(&valid_job)
         .args(["--data-dir"])
@@ -79,7 +80,7 @@ fn cli_crawl_run_requires_stage_and_reports_unavailable() {
     );
     #[cfg(feature = "shouting-toad")]
     assert!(
-        stderr.contains("the ShoutingToad adapter is not wired yet"),
+        stderr.contains("ShoutingToad binary not found"),
         "unexpected stderr: {stderr}"
     );
 }
@@ -112,6 +113,7 @@ fn cli_history_run_requires_stage_and_reports_unavailable() {
     write_done_frame(&data_dir, "history-job");
 
     let out_valid = Command::new(bin)
+        .env("SHOUTING_TOAD_BIN", "/nonexistent/shouting-toad")
         .args(["history", "run"])
         .arg(&valid_job)
         .args(["--data-dir"])
@@ -131,7 +133,7 @@ fn cli_history_run_requires_stage_and_reports_unavailable() {
     );
     #[cfg(feature = "shouting-toad")]
     assert!(
-        stderr.contains("the ShoutingToad adapter is not wired yet"),
+        stderr.contains("ShoutingToad binary not found"),
         "unexpected stderr: {stderr}"
     );
 }

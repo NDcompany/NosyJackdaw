@@ -12,7 +12,8 @@ readme = "README.md"
 [workspace]
 
 [features]
-# Crawling and history go through the ShoutingToad library (path dependency, added in unit 10).
+# Crawling and history run the built ShoutingToad binary (SHOUTING_TOAD_BIN or PATH); on by default.
+default = ["shouting-toad"]
 shouting-toad = []
 gui = ["dep:eframe", "dep:image", "dep:rfd", "dep:winresource"]
 

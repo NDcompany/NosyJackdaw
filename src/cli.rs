@@ -14,14 +14,14 @@ use clap::{Parser, Subcommand};
 use crate::analyze::study::{is_kebab_id, run_study, Study, StudyStage};
 use crate::analyze::{AnalyzeOptions, Analyzer};
 #[cfg(feature = "shouting-toad")]
-use crate::crawl::{run_crawl, CrawlError, CrawlOptions, NullBackend};
+use crate::crawl::{run_crawl, CrawlError, CrawlOptions};
 use crate::dns::lookup::{Limiter, LimiterOptions};
 use crate::dns::run::{run_dns, DEFAULT_CHUNK_SIZE};
 use crate::dns::HickoryBackend;
 use crate::frame::{build_frame_source, write_frame};
 use crate::history::validate_year_range;
 #[cfg(feature = "shouting-toad")]
-use crate::history::{run_history, HistoryError, NullHistoryBackend};
+use crate::history::{run_history, HistoryError};
 use crate::job::{Job, Stage};
 use crate::mcp::transport::{serve_http, serve_stdio, DEFAULT_HTTP_ADDR};
 use crate::mcp::McpContext;
@@ -1110,13 +1110,20 @@ fn crawl_run(job_path: &Path, data_dir: &Path, max_pages: usize) -> ExitCode {
             ..CrawlOptions::default()
         };
 
-        match run_crawl(&NullBackend, &frame_dir, &out_dir, &html_root, &opts, now) {
+        match run_crawl(
+            &crate::st::StCrawl::from_env(),
+            &frame_dir,
+            &out_dir,
+            &html_root,
+            &opts,
+            now,
+        ) {
             Ok(summary) => {
                 println!("rows={} parts={}", summary.rows, summary.parts);
                 ExitCode::SUCCESS
             }
-            Err(CrawlError::NotAvailable(_)) => {
-                eprintln!("the ShoutingToad adapter is not wired yet");
+            Err(CrawlError::NotAvailable(msg)) => {
+                eprintln!("{msg}");
                 ExitCode::from(2)
             }
             Err(err) => {
@@ -1159,7 +1166,7 @@ fn history_run(job_path: &Path, data_dir: &Path, from_year: i32, to_year: i32) -
         let html_root = data_dir.join("html");
 
         match run_history(
-            &NullHistoryBackend,
+            &crate::st::StHistory::from_env(),
             &frame_dir,
             &out_dir,
             &html_root,
@@ -1170,8 +1177,8 @@ fn history_run(job_path: &Path, data_dir: &Path, from_year: i32, to_year: i32) -
                 println!("rows={} parts={}", summary.rows, summary.parts);
                 ExitCode::SUCCESS
             }
-            Err(HistoryError::NotAvailable(_)) => {
-                eprintln!("the ShoutingToad adapter is not wired yet");
+            Err(HistoryError::NotAvailable(msg)) => {
+                eprintln!("{msg}");
                 ExitCode::from(2)
             }
             Err(err) => {
