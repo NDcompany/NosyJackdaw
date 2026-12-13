@@ -50,7 +50,15 @@ pub struct JobState {
     pub last_finished: Option<u64>,
     /// Whether the most recent finished run succeeded.
     pub last_ok: Option<bool>,
+    /// Set when the last run stopped at a human gate (exit code 3); cleared by the next normal finish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
+
+/// Exit code a job run uses to say it is waiting on a human (a gate file is missing).
+pub const EXIT_WAITING: i32 = 3;
+/// A job waiting on a human is retried this often, so it resumes soon after the sign-off.
+const WAITING_RETRY_SECS: u64 = 3600;
 
 /// Events emitted by [`Scheduler::tick`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +76,11 @@ pub enum Event {
     Paused(String),
     /// A paused heavy job was resumed after cooling down.
     Resumed(String),
+    /// A job stopped at a human gate; its slot is free for other jobs meanwhile.
+    Waiting {
+        /// Identifier of the waiting job.
+        id: String,
+    },
     /// A due job was not started because a scheduling rule blocked it.
     Skipped {
         /// Identifier of the skipped job.
@@ -85,6 +98,7 @@ impl fmt::Display for Event {
             Event::Paused(id) => write!(f, "paused: {id}"),
             Event::Resumed(id) => write!(f, "resumed: {id}"),
             Event::Skipped { id, reason } => write!(f, "skipped: {id} ({reason})"),
+            Event::Waiting { id } => write!(f, "WAITING ON A HUMAN: {id} (gate file missing)"),
         }
     }
 }
@@ -306,15 +320,22 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
         let mut finished_indices = Vec::new();
         for (idx, rj) in self.running.iter().enumerate() {
             if let Some(ok) = self.runner.is_finished(rj.run_id) {
-                finished_indices.push((idx, ok));
+                let waiting = !ok && self.runner.exit_code(rj.run_id) == Some(EXIT_WAITING);
+                finished_indices.push((idx, ok, waiting));
             }
         }
-        for (idx, ok) in finished_indices.into_iter().rev() {
+        for (idx, ok, waiting) in finished_indices.into_iter().rev() {
             let rj = self.running.remove(idx);
             let entry = self.state.entry(rj.id.clone()).or_default();
             entry.last_finished = Some(now);
-            entry.last_ok = Some(ok);
-            events.push(Event::Finished { id: rj.id, ok });
+            if waiting {
+                entry.waiting = Some("gate file missing".to_string());
+                events.push(Event::Waiting { id: rj.id });
+            } else {
+                entry.waiting = None;
+                entry.last_ok = Some(ok);
+                events.push(Event::Finished { id: rj.id, ok });
+            }
         }
 
         // 2. Enforce thermal pause and resume hysteresis on running heavy jobs.
@@ -414,6 +435,9 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
         let Some(last_started) = self.state.get(&job.id).and_then(|s| s.last_started) else {
             return true;
         };
+        if self.state.get(&job.id).is_some_and(|s| s.waiting.is_some()) {
+            return now.saturating_sub(last_started) >= WAITING_RETRY_SECS;
+        }
 
         now.saturating_sub(last_started) >= interval_days * SECS_PER_DAY
     }
@@ -574,6 +598,7 @@ mod tests {
         next_id: RunId,
         started: Vec<String>,
         finished: HashMap<RunId, bool>,
+        codes: HashMap<RunId, i32>,
         paused: Vec<RunId>,
         resumed: Vec<RunId>,
         stopped: Vec<RunId>,
@@ -594,6 +619,10 @@ mod tests {
 
         fn is_finished(&mut self, id: RunId) -> Option<bool> {
             self.finished.remove(&id)
+        }
+
+        fn exit_code(&self, id: RunId) -> Option<i32> {
+            self.codes.get(&id).copied()
         }
 
         fn pause(&mut self, id: RunId) -> Result<(), QueueError> {
@@ -643,6 +672,7 @@ mod tests {
                 dir: "out".to_string(),
                 formats: vec![OutputFormat::Parquet],
             },
+            gate: None,
         };
         (PathBuf::from(format!("{id}.toml")), job)
     }
@@ -1014,6 +1044,50 @@ mod tests {
         );
         // Does not re-run without another request.
         assert!(sched.tick(jan2 + 100 * SECS_PER_DAY).is_empty());
+    }
+
+    #[test]
+    fn gate_exit_marks_waiting_frees_slot_and_retries_hourly() {
+        let jobs = vec![make_job(
+            "monthly-gated",
+            ResourceClass::Heavy,
+            false,
+            ScheduleEvery::Monthly,
+            None,
+        )];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+        let t0 = 1_800_000_000;
+        assert_eq!(
+            sched.tick(t0),
+            vec![Event::Started("monthly-gated".to_string())]
+        );
+        sched.runner.finish(1, false);
+        sched.runner.codes.insert(1, EXIT_WAITING);
+        assert_eq!(
+            sched.tick(t0 + 60),
+            vec![Event::Waiting {
+                id: "monthly-gated".to_string()
+            }]
+        );
+        let st = sched.state().get("monthly-gated").unwrap();
+        assert!(st.waiting.is_some());
+        assert_eq!(st.last_ok, None);
+        assert!(sched.running.is_empty());
+        // Retried an hour after it started, not a month.
+        assert!(sched.tick(t0 + 1800).is_empty());
+        assert_eq!(
+            sched.tick(t0 + WAITING_RETRY_SECS),
+            vec![Event::Started("monthly-gated".to_string())]
+        );
+        sched.runner.finish(2, true);
+        sched.tick(t0 + WAITING_RETRY_SECS + 60);
+        assert_eq!(sched.state().get("monthly-gated").unwrap().waiting, None);
     }
 
     #[test]

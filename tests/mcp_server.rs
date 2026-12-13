@@ -323,6 +323,7 @@ fn mcp_tools_list_create_queue_status_and_tail() {
             last_started: Some(100),
             last_finished: Some(200),
             last_ok: Some(true),
+            waiting: None,
         },
     );
     fs::write(

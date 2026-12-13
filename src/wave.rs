@@ -1,0 +1,117 @@
+//! Recurring waves: a scheduled job keeps its frame frozen (`<data>/<job>/frame`, built once) and
+//! writes each run's stages to a dated snapshot, `<data>/<job>/waves/<YYYY-MM-DD>/<stage>`, so a
+//! monthly tracker appends a new wave and never rewrites an old one. Manual jobs keep
+//! `<data>/<job>/<stage>`.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::job::{Job, ScheduleEvery};
+
+/// Environment variable that pins the wave date (YYYY-MM-DD), e.g. to resume yesterday's wave.
+pub const WAVE_ENV: &str = "NOSYJACKDAW_WAVE";
+
+/// UTC calendar date of a Unix timestamp, as YYYY-MM-DD.
+pub fn utc_date(secs: u64) -> String {
+    // Howard Hinnant's civil_from_days.
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The wave this run writes to: `None` for a manual job, else `NOSYJACKDAW_WAVE` or today (UTC).
+pub fn current_wave(job: &Job) -> Option<String> {
+    if job.schedule.every == ScheduleEvery::Manual {
+        return None;
+    }
+    let pinned = std::env::var(WAVE_ENV).ok().filter(|w| is_wave(w));
+    Some(pinned.unwrap_or_else(|| {
+        utc_date(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        )
+    }))
+}
+
+/// Output directory of a non-frame stage for this run.
+pub fn stage_dir(data_dir: &Path, job: &Job, stage: &str) -> PathBuf {
+    stage_dir_for(data_dir, &job.id, current_wave(job).as_deref(), stage)
+}
+
+/// Output directory of `stage` for `job_id` in `wave` (or the unwaved layout).
+pub fn stage_dir_for(data_dir: &Path, job_id: &str, wave: Option<&str>, stage: &str) -> PathBuf {
+    match wave {
+        Some(w) => data_dir.join(job_id).join("waves").join(w).join(stage),
+        None => data_dir.join(job_id).join(stage),
+    }
+}
+
+/// Whether `s` looks like a wave name (YYYY-MM-DD).
+pub fn is_wave(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+/// Free space in GB on the filesystem holding `path`, where the platform can tell.
+#[cfg(unix)]
+pub fn free_disk_gb(path: &Path) -> Option<f64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return None;
+    }
+    Some(st.f_bavail as f64 * st.f_frsize as f64 / 1e9)
+}
+
+/// Free space in GB on the filesystem holding `path`, where the platform can tell.
+#[cfg(not(unix))]
+pub fn free_disk_gb(_path: &Path) -> Option<f64> {
+    None // ponytail: the floor is a ThinkPad (Linux) guard; add GetDiskFreeSpaceExW if Windows runs studies
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utc_dates() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(951_782_400), "2000-02-29");
+        assert_eq!(utc_date(1_798_761_600), "2027-01-01");
+        assert_eq!(utc_date(1_798_761_599), "2026-12-31");
+    }
+
+    #[test]
+    fn wave_layout_and_names() {
+        let d = Path::new("data");
+        assert_eq!(stage_dir_for(d, "j", None, "dns"), d.join("j").join("dns"));
+        assert_eq!(
+            stage_dir_for(d, "j", Some("2027-01-02"), "dns"),
+            d.join("j").join("waves").join("2027-01-02").join("dns")
+        );
+        assert!(is_wave("2027-01-02"));
+        assert!(!is_wave("2027-1-02") && !is_wave("../../etc/x"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_disk_reads_something() {
+        assert!(free_disk_gb(Path::new(".")).is_some_and(|g| g > 0.0));
+    }
+}

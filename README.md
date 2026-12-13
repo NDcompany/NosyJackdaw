@@ -17,6 +17,7 @@ It is built by N&D Co. and is the sister tool of [ShoutingToad](https://github.c
 | `tls` | Certificate issuer, validity dates, names and protocol, one handshake per host |
 | `crawl` | Homepages and key inner pages, through ShoutingToad, HTML kept in a compressed store |
 | `history` | Past captures of each site from the Wayback Machine, through ShoutingToad (experimental: not yet tested against the live archive) |
+| `classify` | Each stored homepage sorted into a class by regex rules (`page`, `not`, `need`, `common_not`, sibling classes tried first, parked and for-sale pages caught from their text), re-run after every rule fix with no re-crawl |
 
 Then:
 
@@ -25,6 +26,10 @@ Then:
 - `queue` runs jobs on a schedule: one heavy job and one Common Crawl reader at a time, a thermal guard that pauses work when the machine runs hot, pause, resume and stop controls, per-job logs, and systemd unit files for unattended Linux machines. Every stage resumes after a crash.
 - `mcp` serves 13 tools over the Model Context Protocol (stdio, or HTTP on localhost with a bearer token), so an AI agent can list jobs, check the queue, preview frames, run analyses and build reports.
 - A desktop app (egui) for the same jobs and queue.
+
+- `handcheck` draws a seeded random sample per class (leaving out sites judged in earlier draws), scores the judged CSVs against a pass mark (22 of 25 by default) and, once every class passes, writes the job's gate file.
+- `job run` runs a job's stages in order; it is what the queue starts. A scheduled job keeps its frame frozen and writes each run to a dated wave (`<data>/<job>/waves/<YYYY-MM-DD>/<stage>`), never over an old one; query one wave as `NAME=JOB@YYYY-MM-DD/STAGE`. A run is skipped when the data disk has under 40 GB free (`--min-free-gb`).
+- A job can wait on a human: with `[gate] file = "handcheck.done"` and `before = "<stage>"`, `job run` stops before that stage and exits 3, and the queue shows `WAITING ON A HUMAN` in its log, `queue status` and the MCP job tools, frees the slot for other jobs and retries hourly.
 
 Robots.txt is always obeyed and cannot be switched off.
 
@@ -72,6 +77,18 @@ nosyjackdaw mcp --help
 `crawl run` and `history run` call the ShoutingToad binary: set `SHOUTING_TOAD_BIN` to its path or put `shouting-toad` on `PATH`.
 
 Every command has `--help`.
+
+## Lessons from the 2026-12 studies
+
+What our hand-written study scripts ran into on a 7.6 GB research machine, and what NosyJackdaw now does about it:
+
+- Holding every crawl of a stage in memory got the analysis killed. Every stage here streams rows from Parquet, and DuckDB analysis runs under a memory limit with spill to disk.
+- Classification rules are only as good as a hand check. `handcheck` makes that a step of the job: seeded draws, no site judged twice, a pass mark per class, and the next stage gated until all classes pass.
+- Parked and for-sale pages keep a business-like title; only their text says so. `classify` tests the first 300 characters of text for them.
+- Words shared with other trades ("mechanical" for mechanic, "ballroom" for venues) need `not` and `need` rules, and civil-law notaries had to be tried before lawyers (`siblings`).
+- A study waiting on a person sat silent for four days and left the machine idle. Waiting is now a loud queue state that lets other jobs run.
+- Two Common Crawl readers on one home line slow each other to a crawl: the queue runs one at a time; live crawls may run alongside.
+- Trackers that re-measure a panel need a frozen frame, dated snapshots that are never rewritten and a free-disk floor.
 
 ## Licence
 

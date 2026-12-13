@@ -58,6 +58,8 @@ struct DatasetRefArg {
     name: String,
     job: String,
     stage: String,
+    #[serde(default)]
+    wave: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -98,7 +100,7 @@ pub fn tool_definitions() -> Vec<JsonValue> {
     vec![
         tool_schema(
             "list_jobs",
-            "List every job file in the jobs directory with its validation status and queue state.",
+            "List every job file in the jobs directory with its validation status and queue state (queue_state.waiting is set while a job waits on a human gate).",
             json!({}),
             &[],
         ),
@@ -221,8 +223,12 @@ pub fn tool_definitions() -> Vec<JsonValue> {
                             },
                             "stage": {
                                 "type": "string",
-                                "description": "Dataset stage name: frame, dns, tls, or crawl.",
-                                "enum": ["frame", "dns", "tls", "crawl"]
+                                "description": "Dataset stage name: frame, dns, tls, crawl or classify.",
+                                "enum": ["frame", "dns", "tls", "crawl", "classify"]
+                            },
+                            "wave": {
+                                "type": "string",
+                                "description": "Wave date (YYYY-MM-DD) of a scheduled job; omit for a manual job."
                             }
                         },
                         "required": ["name", "job", "stage"],
@@ -292,8 +298,8 @@ pub fn tool_definitions() -> Vec<JsonValue> {
                 },
                 "stage": {
                     "type": "string",
-                    "description": "Dataset stage name: frame, dns, tls, or crawl.",
-                    "enum": ["frame", "dns", "tls", "crawl"]
+                    "description": "Dataset stage name: frame, dns, tls, crawl or classify.",
+                    "enum": ["frame", "dns", "tls", "crawl", "classify"]
                 },
                 "n": {
                     "type": "integer",
@@ -667,11 +673,15 @@ fn tool_sql_query(ctx: &McpContext, args: SqlQueryArgs) -> Result<JsonValue, Str
         validate_kebab(&ds.job, "dataset job")?;
         let Some(stage) = StudyStage::parse(&ds.stage) else {
             return Err(format!(
-                "invalid stage '{}': expected frame, dns, tls, or crawl",
+                "invalid stage '{}': expected frame, dns, tls, crawl or classify",
                 ds.stage
             ));
         };
-        let ds_dir = ctx.data_dir.join(&ds.job).join(stage.as_str());
+        if ds.wave.as_deref().is_some_and(|w| !crate::wave::is_wave(w)) {
+            return Err("wave must be YYYY-MM-DD".to_string());
+        }
+        let ds_dir =
+            crate::wave::stage_dir_for(&ctx.data_dir, &ds.job, ds.wave.as_deref(), stage.as_str());
         resolved_datasets.push((ds.name.as_str(), ds_dir));
     }
 
@@ -834,7 +844,7 @@ fn tool_sample(ctx: &McpContext, args: SampleArgs) -> Result<JsonValue, String> 
     validate_kebab(&args.job, "job")?;
     let Some(stage) = StudyStage::parse(&args.stage) else {
         return Err(format!(
-            "invalid stage '{}': expected frame, dns, tls, or crawl",
+            "invalid stage '{}': expected frame, dns, tls, crawl or classify",
             args.stage
         ));
     };

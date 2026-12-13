@@ -97,6 +97,18 @@ pub enum Commands {
         #[command(subcommand)]
         command: AnalyzeCommands,
     },
+    /// Classify stored homepages with regex rules (re-run after every rule fix, no re-crawl).
+    Classify {
+        /// Classify subcommand to run.
+        #[command(subcommand)]
+        command: ClassifyCommands,
+    },
+    /// Precision hand checks: draw samples per class, then score them against a pass mark.
+    Handcheck {
+        /// Hand-check subcommand to run.
+        #[command(subcommand)]
+        command: HandcheckCommands,
+    },
     /// Build HTML, SVG, CSV, and text reports from study outputs.
     Report {
         /// Report subcommand to run.
@@ -235,6 +247,19 @@ pub enum JobCommands {
         #[arg(required = true, value_name = "FILE")]
         files: Vec<PathBuf>,
     },
+    /// Run a job's stages in order (what the queue starts). A scheduled job writes a dated wave
+    /// over its frozen frame; a missing gate file stops before the gated stage with exit code 3.
+    Run {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR", default_value = "data")]
+        data_dir: PathBuf,
+        /// Skip the run (exit 0) when the data disk has less free space than this, in GB.
+        #[arg(long, value_name = "GB", default_value_t = 40.0)]
+        min_free_gb: f64,
+    },
 }
 
 /// Subcommands under `nosyjackdaw frame`.
@@ -295,6 +320,68 @@ pub enum DnsCommands {
         /// Upstream DNS resolver IP address (repeatable).
         #[arg(long = "resolver", value_name = "IP")]
         resolver: Vec<IpAddr>,
+    },
+}
+
+/// Subcommands under `nosyjackdaw classify`.
+#[derive(Debug, Subcommand)]
+pub enum ClassifyCommands {
+    /// Classify every stored homepage of a job's crawl into `<job>/classify`.
+    Run {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Rules TOML (common_not, parked, [[class]] page / not / need / siblings).
+        #[arg(long, value_name = "FILE")]
+        rules: PathBuf,
+    },
+}
+
+/// Subcommands under `nosyjackdaw handcheck`.
+#[derive(Debug, Subcommand)]
+pub enum HandcheckCommands {
+    /// Draw up to N confirmed sites per class into a CSV to judge (fill `correct` with y or n).
+    Draw {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Sites per class.
+        #[arg(long, default_value_t = 25)]
+        n: usize,
+        /// Seed; use a new one for each later draw (2026, 2027, 2028).
+        #[arg(long)]
+        seed: u64,
+        /// Earlier check CSVs whose sites are left out (repeatable).
+        #[arg(long = "exclude", value_name = "CSV")]
+        exclude: Vec<PathBuf>,
+        /// CSV to write.
+        #[arg(long, value_name = "CSV")]
+        out: PathBuf,
+    },
+    /// Score judged CSVs (the last file holding a class decides); writes the job's gate file when
+    /// every class passes, else exits 1.
+    Score {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Judged check CSVs, oldest first (repeatable).
+        #[arg(long = "check", value_name = "CSV", required = true)]
+        checks: Vec<PathBuf>,
+        /// Correct items needed out of every `of`.
+        #[arg(long, default_value_t = 22)]
+        pass: usize,
+        /// Sample size the pass mark refers to.
+        #[arg(long, default_value_t = 25)]
+        of: usize,
     },
 }
 
@@ -384,7 +471,7 @@ pub enum AnalyzeCommands {
         /// Base directory where job datasets are stored.
         #[arg(long, value_name = "DIR")]
         data_dir: PathBuf,
-        /// Dataset binding in NAME=JOB/STAGE form (repeatable).
+        /// Dataset binding in NAME=JOB/STAGE form, or NAME=JOB@YYYY-MM-DD/STAGE for one wave (repeatable).
         #[arg(long = "dataset", value_name = "NAME=JOB/STAGE")]
         datasets: Vec<String>,
         /// SQL query to execute.
@@ -418,6 +505,11 @@ pub fn run(cli: Cli) -> ExitCode {
     match cli.command {
         Commands::Job { command } => match command {
             JobCommands::Validate { files } => validate_files(&files),
+            JobCommands::Run {
+                job,
+                data_dir,
+                min_free_gb,
+            } => job_run(&job, &data_dir, min_free_gb),
         },
         Commands::Queue { command } => match command {
             QueueCommands::Run {
@@ -479,6 +571,30 @@ pub fn run(cli: Cli) -> ExitCode {
                 qps,
                 port,
             } => tls_run(&job, &data_dir, concurrency, qps, port),
+        },
+        Commands::Classify { command } => match command {
+            ClassifyCommands::Run {
+                job,
+                data_dir,
+                rules,
+            } => classify_run(&job, &data_dir, &rules),
+        },
+        Commands::Handcheck { command } => match command {
+            HandcheckCommands::Draw {
+                job,
+                data_dir,
+                n,
+                seed,
+                exclude,
+                out,
+            } => handcheck_draw(&job, &data_dir, n, seed, &exclude, &out),
+            HandcheckCommands::Score {
+                job,
+                data_dir,
+                checks,
+                pass,
+                of,
+            } => handcheck_score(&job, &data_dir, &checks, pass, of),
         },
         Commands::Crawl { command } => match command {
             CrawlCommands::Run {
@@ -787,6 +903,9 @@ fn queue_status(state_dir: &Path) -> ExitCode {
         }
     }
     for (id, st) in state {
+        if let Some(why) = &st.waiting {
+            println!("WAITING ON A HUMAN: {id} ({why})");
+        }
         println!(
             "{id}: last_started={:?} last_finished={:?} last_ok={:?}",
             st.last_started, st.last_finished, st.last_ok
@@ -878,6 +997,187 @@ fn mcp_run(
     if let Err(err) = serve_stdio(&ctx) {
         eprintln!("error: {err}");
         return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+fn job_run(job_path: &Path, data_dir: &Path, min_free_gb: f64) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+    if let Some(free) = crate::wave::free_disk_gb(data_dir)
+        .or_else(|| data_dir.parent().and_then(crate::wave::free_disk_gb))
+    {
+        if free < min_free_gb {
+            println!(
+                "skipped: {free:.1} GB free, under the {min_free_gb} GB floor ({})",
+                job.id
+            );
+            return ExitCode::SUCCESS;
+        }
+    }
+    if let Some(wave) = crate::wave::current_wave(&job) {
+        println!(
+            "wave {wave} (frame frozen at {})",
+            data_dir.join(&job.id).join("frame").display()
+        );
+    }
+    let mut code = frame_build(job_path, data_dir, &[], None);
+    let mut crawled = false;
+    for stage in job.stages.iter().skip(1) {
+        if code != ExitCode::SUCCESS {
+            return code;
+        }
+        if let Some(gate) = job.gate.as_ref().filter(|g| g.before == *stage) {
+            let file = data_dir.join(&gate.file);
+            if !file.exists() {
+                println!(
+                    "WAITING ON A HUMAN: {} stops before {stage:?} until {} exists",
+                    job.id,
+                    file.display()
+                );
+                return ExitCode::from(crate::queue::sched::EXIT_WAITING as u8);
+            }
+        }
+        code = match stage {
+            Stage::Frame => ExitCode::SUCCESS,
+            Stage::Dns => dns_run(job_path, data_dir, 50, 100, &[]),
+            Stage::Tls => tls_run(job_path, data_dir, 20, 20, 443),
+            Stage::Homepage | Stage::KeyPages if !crawled => {
+                crawled = true;
+                let pages = if job.stages.contains(&Stage::KeyPages) {
+                    5
+                } else {
+                    1
+                };
+                crawl_run(job_path, data_dir, pages)
+            }
+            Stage::Homepage | Stage::KeyPages => ExitCode::SUCCESS,
+            Stage::History | Stage::Analyze | Stage::Report => {
+                println!("{stage:?}: run it on its own (history run, analyze run, report)");
+                ExitCode::SUCCESS
+            }
+        };
+    }
+    code
+}
+
+fn classify_run(job_path: &Path, data_dir: &Path, rules_path: &Path) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+    let rules = match crate::classify::Rules::load(rules_path) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {}: {err}", rules_path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let res = crate::classify::run_classify(
+        &rules,
+        &data_dir.join(&job.id).join("frame"),
+        &crate::wave::stage_dir(data_dir, &job, "crawl"),
+        &data_dir.join("html"),
+        &crate::wave::stage_dir(data_dir, &job, "classify"),
+    );
+    match res {
+        Ok(summary) => {
+            println!("rows={} parts={}", summary.rows, summary.parts);
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn handcheck_draw(
+    job_path: &Path,
+    data_dir: &Path,
+    n: usize,
+    seed: u64,
+    exclude: &[PathBuf],
+    out: &Path,
+) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+    let files: Vec<&Path> = exclude.iter().map(PathBuf::as_path).collect();
+    let res = crate::handcheck::judged_hosts(&files).and_then(|judged| {
+        crate::handcheck::draw(
+            &crate::wave::stage_dir(data_dir, &job, "classify"),
+            n,
+            seed,
+            &judged,
+            out,
+        )
+    });
+    match res {
+        Ok(rows) => {
+            println!("drew {rows} rows (seed {seed}) into {}", out.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn handcheck_score(
+    job_path: &Path,
+    data_dir: &Path,
+    checks: &[PathBuf],
+    pass: usize,
+    of: usize,
+) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+    let files: Vec<&Path> = checks.iter().map(PathBuf::as_path).collect();
+    let scores = crate::handcheck::classes_in(&crate::wave::stage_dir(data_dir, &job, "classify"))
+        .and_then(|classes| crate::handcheck::score(&classes, &files, pass, of));
+    let scores = match scores {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut summary = String::new();
+    for s in &scores {
+        let verdict = if s.passed() {
+            "pass"
+        } else if s.judged < s.drawn || s.drawn == 0 {
+            "open"
+        } else {
+            "FAIL"
+        };
+        summary += &format!(
+            "{}\t{}/{} judged\t{} correct (need {})\t{verdict}\n",
+            s.class, s.judged, s.drawn, s.correct, s.needed
+        );
+    }
+    print!("{summary}");
+    let open = scores.iter().filter(|s| !s.passed()).count();
+    if open > 0 {
+        println!("{open} of {} classes not passed yet", scores.len());
+        return ExitCode::FAILURE;
+    }
+    if let Some(gate) = &job.gate {
+        let file = data_dir.join(&gate.file);
+        if let Err(err) = fs::write(&file, &summary) {
+            eprintln!("error: {}: {err}", file.display());
+            return ExitCode::FAILURE;
+        }
+        println!(
+            "all {} classes passed: gate opened ({})",
+            scores.len(),
+            file.display()
+        );
+    } else {
+        println!("all {} classes passed", scores.len());
     }
     ExitCode::SUCCESS
 }
@@ -1004,7 +1304,7 @@ fn dns_run(
     };
 
     let frame_dir = data_dir.join(&job.id).join("frame");
-    let out_dir = data_dir.join(&job.id).join("dns");
+    let out_dir = crate::wave::stage_dir(data_dir, &job, "dns");
     let now = i64::try_from(now_unix_secs()).unwrap_or(i64::MAX);
 
     match rt.block_on(run_dns(
@@ -1058,7 +1358,7 @@ fn tls_run(job_path: &Path, data_dir: &Path, concurrency: usize, qps: u32, port:
     };
 
     let frame_dir = data_dir.join(&job.id).join("frame");
-    let out_dir = data_dir.join(&job.id).join("tls");
+    let out_dir = crate::wave::stage_dir(data_dir, &job, "tls");
     let now = i64::try_from(now_unix_secs()).unwrap_or(i64::MAX);
     let opts = TlsRunOptions {
         max_in_flight: concurrency,
@@ -1102,7 +1402,7 @@ fn crawl_run(job_path: &Path, data_dir: &Path, max_pages: usize) -> ExitCode {
     #[cfg(feature = "shouting-toad")]
     {
         let frame_dir = data_dir.join(&job.id).join("frame");
-        let out_dir = data_dir.join(&job.id).join("crawl");
+        let out_dir = crate::wave::stage_dir(data_dir, &job, "crawl");
         let html_root = data_dir.join("html");
         let now = i64::try_from(now_unix_secs()).unwrap_or(i64::MAX);
         let opts = CrawlOptions {
@@ -1162,7 +1462,7 @@ fn history_run(job_path: &Path, data_dir: &Path, from_year: i32, to_year: i32) -
     #[cfg(feature = "shouting-toad")]
     {
         let frame_dir = data_dir.join(&job.id).join("frame");
-        let out_dir = data_dir.join(&job.id).join("history");
+        let out_dir = crate::wave::stage_dir(data_dir, &job, "history");
         let html_root = data_dir.join("html");
 
         match run_history(
@@ -1228,7 +1528,9 @@ fn analyze_run(
     }
 }
 
-fn parse_dataset_spec(spec: &str) -> Result<(&str, &str, StudyStage), String> {
+type DatasetSpec<'a> = (&'a str, &'a str, Option<&'a str>, StudyStage);
+
+fn parse_dataset_spec(spec: &str) -> Result<DatasetSpec<'_>, String> {
     let Some((name, target)) = spec.split_once('=') else {
         return Err(format!(
             "invalid --dataset '{spec}': expected NAME=JOB/STAGE"
@@ -1239,15 +1541,24 @@ fn parse_dataset_spec(spec: &str) -> Result<(&str, &str, StudyStage), String> {
             "invalid --dataset '{spec}': expected NAME=JOB/STAGE"
         ));
     };
+    let (job, wave) = match job.split_once('@') {
+        Some((j, w)) if crate::wave::is_wave(w) => (j, Some(w)),
+        Some(_) => {
+            return Err(format!(
+                "invalid wave in --dataset '{spec}': expected JOB@YYYY-MM-DD"
+            ))
+        }
+        None => (job, None),
+    };
     if !is_kebab_id(job) {
         return Err(format!("invalid job id '{job}' in --dataset '{spec}'"));
     }
     let Some(stage) = StudyStage::parse(stage_str) else {
         return Err(format!(
-            "invalid stage '{stage_str}' in --dataset '{spec}': expected frame, dns, tls, or crawl"
+            "invalid stage '{stage_str}' in --dataset '{spec}': expected frame, dns, tls, crawl or classify"
         ));
     };
-    Ok((name, job, stage))
+    Ok((name, job, wave, stage))
 }
 
 fn analyze_query(data_dir: &Path, datasets: &[String], sql: &str, max_rows: usize) -> ExitCode {
@@ -1274,8 +1585,8 @@ fn analyze_query(data_dir: &Path, datasets: &[String], sql: &str, max_rows: usiz
         }
     };
 
-    for (name, job, stage) in parsed {
-        let ds_dir = data_dir.join(job).join(stage.as_str());
+    for (name, job, wave, stage) in parsed {
+        let ds_dir = crate::wave::stage_dir_for(data_dir, job, wave, stage.as_str());
         if let Err(err) = analyzer.register(name, &ds_dir) {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;

@@ -93,6 +93,11 @@ pub trait Runner {
 
     /// Stop a running job.
     fn stop(&mut self, id: RunId) -> Result<(), QueueError>;
+
+    /// Exit code of a finished run, when the runner knows it.
+    fn exit_code(&self, _id: RunId) -> Option<i32> {
+        None
+    }
 }
 
 /// Spawns external commands for jobs and tracks their child processes.
@@ -104,6 +109,7 @@ pub struct ProcessRunner {
     pub args: Vec<String>,
     log_dir: Option<PathBuf>,
     children: HashMap<RunId, Child>,
+    exit_codes: HashMap<RunId, i32>,
     next_id: RunId,
 }
 
@@ -115,6 +121,7 @@ impl ProcessRunner {
             args,
             log_dir: None,
             children: HashMap::new(),
+            exit_codes: HashMap::new(),
             next_id: 1,
         }
     }
@@ -163,6 +170,9 @@ impl Runner for ProcessRunner {
         match child.try_wait() {
             Ok(Some(status)) => {
                 self.children.remove(&id);
+                if let Some(code) = status.code() {
+                    self.exit_codes.insert(id, code);
+                }
                 Some(status.success())
             }
             Ok(None) => None,
@@ -171,6 +181,10 @@ impl Runner for ProcessRunner {
                 Some(false)
             }
         }
+    }
+
+    fn exit_code(&self, id: RunId) -> Option<i32> {
+        self.exit_codes.get(&id).copied()
     }
 
     #[cfg(unix)]
@@ -320,6 +334,7 @@ mod unix_tests {
                 dir: "out".to_string(),
                 formats: vec![OutputFormat::Parquet],
             },
+            gate: None,
         }
     }
 

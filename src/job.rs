@@ -33,6 +33,21 @@ pub struct Job {
     pub schedule: Schedule,
     /// Output directory and formats.
     pub output: Output,
+    /// Optional human gate: stages from `before` on wait until `file` exists.
+    #[serde(default)]
+    pub gate: Option<Gate>,
+}
+
+/// A human sign-off the job waits for, such as a precision hand check (`handcheck score` writes
+/// the file once every class passes). Until the file exists, `job run` stops before `before`,
+/// exits with code 3 and the queue reports the job as waiting on a human.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Gate {
+    /// File whose existence opens the gate, relative to the data directory or absolute.
+    pub file: String,
+    /// First stage that needs the gate open.
+    pub before: Stage,
 }
 
 /// Resource consumption class of a job.
@@ -247,6 +262,16 @@ impl Job {
 
         if self.stages.contains(&Stage::History) && !self.uses_common_crawl {
             errors.push("stage \"history\" requires uses_common_crawl = true".to_string());
+        }
+
+        if let Some(gate) = &self.gate {
+            if gate.before == Stage::Frame || !self.stages.contains(&gate.before) {
+                errors
+                    .push("gate.before must name a stage of this job other than frame".to_string());
+            }
+            if gate.file.trim().is_empty() {
+                errors.push("gate.file must not be empty".to_string());
+            }
         }
     }
 

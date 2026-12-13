@@ -2,10 +2,12 @@
 
 pub mod analyze;
 pub mod app;
+pub mod classify;
 pub mod cli;
 pub mod crawl;
 pub mod dns;
 pub mod frame;
+pub mod handcheck;
 pub mod history;
 pub mod job;
 pub mod mcp;
@@ -15,3 +17,4 @@ pub mod report;
 pub mod st;
 pub mod store;
 pub mod tls;
+pub mod wave;

@@ -20,6 +20,8 @@ pub enum StudyStage {
     Tls,
     /// Web crawl stage.
     Crawl,
+    /// Classified homepages (`classify run`).
+    Classify,
 }
 
 impl StudyStage {
@@ -30,6 +32,7 @@ impl StudyStage {
             StudyStage::Dns => "dns",
             StudyStage::Tls => "tls",
             StudyStage::Crawl => "crawl",
+            StudyStage::Classify => "classify",
         }
     }
 
@@ -40,6 +43,7 @@ impl StudyStage {
             "dns" => Some(StudyStage::Dns),
             "tls" => Some(StudyStage::Tls),
             "crawl" => Some(StudyStage::Crawl),
+            "classify" => Some(StudyStage::Classify),
             _ => None,
         }
     }
@@ -53,8 +57,11 @@ pub struct StudyDataset {
     pub name: String,
     /// Job ID whose dataset directory is loaded.
     pub job: String,
-    /// Pipeline stage subdirectory (`frame`, `dns`, `tls`, or `crawl`).
+    /// Pipeline stage subdirectory (`frame`, `dns`, `tls`, `crawl` or `classify`).
     pub stage: StudyStage,
+    /// Wave (YYYY-MM-DD) of a scheduled job; absent for a manual job's single run.
+    #[serde(default)]
+    pub wave: Option<String>,
 }
 
 /// Single SQL query inside a [`Study`].
@@ -142,6 +149,12 @@ impl Study {
                     ds.name, ds.job
                 )));
             }
+            if ds.wave.as_deref().is_some_and(|w| !crate::wave::is_wave(w)) {
+                return Err(AnalyzeError::Rejected(format!(
+                    "dataset '{}' wave must be YYYY-MM-DD",
+                    ds.name
+                )));
+            }
         }
 
         if self.query.is_empty() {
@@ -217,7 +230,8 @@ pub fn run_study(
 
     let analyzer = Analyzer::open(opts)?;
     for ds in &study.dataset {
-        let ds_dir = data_dir.join(&ds.job).join(ds.stage.as_str());
+        let ds_dir =
+            crate::wave::stage_dir_for(data_dir, &ds.job, ds.wave.as_deref(), ds.stage.as_str());
         analyzer.register(&ds.name, &ds_dir)?;
     }
     analyzer.lock_down()?;

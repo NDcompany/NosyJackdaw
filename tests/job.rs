@@ -244,3 +244,18 @@ fn cli_validate_valid_invalid_and_missing() {
         .expect("run nosyjackdaw");
     assert!(!missing_out.status.success());
 }
+
+#[test]
+fn gate_must_name_a_later_stage() {
+    let ok = format!("{VALID_JOB}\n[gate]\nfile = \"handcheck.done\"\nbefore = \"dns\"\n");
+    let job = Job::from_toml(&ok).expect("gate parses");
+    assert!(job.validate().is_empty(), "{:?}", job.validate());
+    assert_has_error(
+        &ok.replace("before = \"dns\"", "before = \"frame\""),
+        "gate.before",
+    );
+    assert_has_error(
+        &ok.replace("before = \"dns\"", "before = \"tls\""),
+        "gate.before",
+    );
+}
