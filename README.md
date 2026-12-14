@@ -6,7 +6,9 @@ A free, open-source (AGPL-3.0) engine for studying thousands of websites at once
 
 It is built by N&D Co. and is the sister tool of [ShoutingToad](https://github.com/NDcompany/ShoutingToad), our open-source SEO spider, which it uses as its crawler.
 
-**Status: early development, no release yet.** Build it from source (below). Expect the job format and CLI to change before 1.0.
+**Status: early development.** Version 0.1.0 is the first release: [download it](https://github.com/NDcompany/NosyJackdaw/releases/latest) for Windows or Linux, or build it from source (below). Expect the job format and CLI to change before 1.0.
+
+**User guide:** the [NosyJackdaw wiki](https://github.com/NDcompany/NosyJackdaw/wiki) covers installation, a quick start, every stage, the queue, the desktop app and the MCP server.
 
 ## What a study can collect
 
@@ -63,7 +65,7 @@ formats = ["parquet", "html"]
 
 ## Build and run
 
-You need Rust (stable). The first build compiles DuckDB and takes a while.
+The [releases page](https://github.com/NDcompany/NosyJackdaw/releases/latest) has ready builds. To build it yourself you need Rust (stable). The first build compiles DuckDB and takes a while.
 
 ```sh
 cargo build --release                                      # the nosyjackdaw CLI
