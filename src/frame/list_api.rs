@@ -109,7 +109,8 @@ fn halves(lo: Bound, hi: Bound) -> Option<((Bound, Bound), (Bound, Bound))> {
 /// Settings of a list API source, from the job's `[frame]`.
 #[derive(Debug, Clone)]
 pub struct ListApi {
-    /// URL with `{lo}`, `{hi}`, `{page}` and optionally `{per_page}`.
+    /// URL with `{lo}`, `{hi}` (or `{hi_next}`, the day or value after `hi`, for APIs whose upper
+    /// bound is exclusive, such as `created_before`), `{page}` and optionally `{per_page}`.
     pub url: String,
     /// Range searched, both ends included.
     pub range: (Bound, Bound),
@@ -233,6 +234,7 @@ impl ListApiIter {
                 .cfg
                 .url
                 .replace("{lo}", &lo.show())
+                .replace("{hi_next}", &hi.with(hi.value() + 1).show())
                 .replace("{hi}", &hi.show())
                 .replace("{page}", &page.to_string())
                 .replace("{per_page}", &self.cfg.per_page.to_string());

@@ -416,9 +416,9 @@ impl Job {
             }
             FrameSource::ListApi => {
                 match self.frame.url.as_deref() {
-                    Some(u) if ["{lo}", "{hi}", "{page}"].iter().all(|k| u.contains(k)) => {}
+                    Some(u) if u.contains("{lo}") && u.contains("{hi") && u.contains("{page}") => {}
                     _ => errors.push(
-                        "frame.url must hold {lo}, {hi} and {page} when frame.source = \"list_api\""
+                        "frame.url must hold {lo}, {hi} (or {hi_next}) and {page} when frame.source = \"list_api\""
                             .to_string(),
                     ),
                 }
