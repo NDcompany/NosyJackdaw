@@ -118,7 +118,7 @@ pub struct RunningInfo {
     pub class: ResourceClass,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct RunningJob {
     id: String,
     run_id: RunId,
@@ -127,6 +127,7 @@ struct RunningJob {
     uses_common_crawl: bool,
     paused: bool,
     manual_paused: bool,
+    _heavy_lock: Option<fs::File>,
 }
 
 /// Schedules validated jobs while enforcing concurrency and thermal limits.
@@ -139,6 +140,7 @@ pub struct Scheduler<T: Thermal, R: Runner> {
     state: BTreeMap<String, JobState>,
     requests: HashSet<String>,
     last_now: Option<u64>,
+    heavy_lock: Option<PathBuf>,
 }
 
 impl<T: Thermal, R: Runner> Scheduler<T, R> {
@@ -176,7 +178,14 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
             state: BTreeMap::new(),
             requests: HashSet::new(),
             last_now: None,
+            heavy_lock: None,
         })
+    }
+
+    /// Configure an optional exclusive lock file held while a heavy job runs (2026-12 studies).
+    pub fn with_heavy_lock(mut self, path: Option<PathBuf>) -> Self {
+        self.heavy_lock = path;
+        self
     }
 
     /// Request a job by ID to run as soon as scheduling rules allow.
@@ -383,6 +392,35 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
                 continue;
             }
 
+            let heavy_lock_guard = if job.resource_class == ResourceClass::Heavy {
+                if let Some(lock_path) = &self.heavy_lock {
+                    match try_acquire_heavy_lock(lock_path) {
+                        Ok(HeavyLockResult::Acquired(file)) => file,
+                        Ok(HeavyLockResult::Held) => {
+                            events.push(Event::Skipped {
+                                id: job.id.clone(),
+                                reason: format!(
+                                    "held: another crawl holds {}",
+                                    lock_path.display()
+                                ),
+                            });
+                            continue;
+                        }
+                        Err(err) => {
+                            events.push(Event::Skipped {
+                                id: job.id.clone(),
+                                reason: format!("heavy lock error: {err}"),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             match self.runner.start(job, path) {
                 Ok(run_id) => {
                     self.running.push(RunningJob {
@@ -393,6 +431,7 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
                         uses_common_crawl: job.uses_common_crawl,
                         paused: false,
                         manual_paused: false,
+                        _heavy_lock: heavy_lock_guard,
                     });
                     self.requests.remove(&job.id);
                     let entry = self.state.entry(job.id.clone()).or_default();
@@ -532,6 +571,46 @@ pub fn apply_controls<T: Thermal, R: Runner>(
         eprintln!("warning: failed to remove {}: {err}", ctrl_path.display());
     }
     events
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+enum HeavyLockResult {
+    Acquired(Option<fs::File>),
+    Held,
+}
+
+#[cfg(unix)]
+fn try_acquire_heavy_lock(path: &Path) -> std::io::Result<HeavyLockResult> {
+    use std::os::unix::io::AsRawFd;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    // Safety: `file` owns a valid open file descriptor for the duration of this call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        Ok(HeavyLockResult::Acquired(Some(file)))
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            Ok(HeavyLockResult::Held)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn try_acquire_heavy_lock(_path: &Path) -> std::io::Result<HeavyLockResult> {
+    Ok(HeavyLockResult::Acquired(None))
 }
 
 fn class_rank(class: ResourceClass) -> u8 {
@@ -1315,5 +1394,64 @@ mod tests {
         let events = apply_controls(&mut sched, dir.path());
         assert_eq!(events, vec![Event::Paused("light-a".to_string())]);
         assert!(!ctrl_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heavy_lock_holds_heavy_job_until_released_and_allows_light_job() {
+        use std::os::unix::io::AsRawFd;
+
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join(".heavy.lock");
+        let holder = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        let rc = unsafe { libc::flock(holder.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        assert_eq!(rc, 0);
+
+        let jobs = vec![
+            make_job(
+                "heavy-a",
+                ResourceClass::Heavy,
+                false,
+                ScheduleEvery::Daily,
+                None,
+            ),
+            make_job(
+                "light-a",
+                ResourceClass::Light,
+                false,
+                ScheduleEvery::Daily,
+                None,
+            ),
+        ];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap()
+        .with_heavy_lock(Some(lock_path.clone()));
+
+        let ev1 = sched.tick(100);
+        assert!(ev1.iter().any(|e| matches!(
+            e,
+            Event::Skipped { id, reason } if id == "heavy-a" && reason.starts_with("held: another crawl holds ")
+        )));
+        assert!(ev1
+            .iter()
+            .any(|e| matches!(e, Event::Started(id) if id == "light-a")));
+
+        drop(holder);
+
+        let ev2 = sched.tick(110);
+        assert!(ev2
+            .iter()
+            .any(|e| matches!(e, Event::Started(id) if id == "heavy-a")));
     }
 }

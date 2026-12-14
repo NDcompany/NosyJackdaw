@@ -185,6 +185,9 @@ pub enum QueueCommands {
         /// Run a single scheduler tick and exit.
         #[arg(long)]
         once: bool,
+        /// Optional exclusive lock file held while a heavy job runs (ignored on Windows).
+        #[arg(long, value_name = "FILE")]
+        heavy_lock: Option<PathBuf>,
     },
     /// Request a job to run as soon as scheduling rules allow.
     Request {
@@ -333,8 +336,8 @@ pub enum DnsCommands {
         /// Base directory where job datasets are stored.
         #[arg(long, value_name = "DIR")]
         data_dir: PathBuf,
-        /// Maximum number of concurrent in-flight DNS queries.
-        #[arg(long, default_value_t = 50, value_name = "N")]
+        /// Maximum number of concurrent in-flight DNS queries (default 32: local resolvers fail above this).
+        #[arg(long, default_value_t = 32, value_name = "N")]
         concurrency: usize,
         /// Maximum number of DNS queries per second.
         #[arg(long, default_value_t = 100, value_name = "N")]
@@ -591,7 +594,8 @@ pub fn run(cli: Cli) -> ExitCode {
                 state_dir,
                 interval,
                 once,
-            } => queue_run(&jobs_dir, &state_dir, interval, once),
+                heavy_lock,
+            } => queue_run(&jobs_dir, &state_dir, interval, once, heavy_lock),
             QueueCommands::Request {
                 id,
                 jobs_dir: _,
@@ -898,7 +902,13 @@ where
     }
 }
 
-fn queue_run(jobs_dir: &Path, state_dir: &Path, interval: u64, once: bool) -> ExitCode {
+fn queue_run(
+    jobs_dir: &Path,
+    state_dir: &Path,
+    interval: u64,
+    once: bool,
+    heavy_lock: Option<PathBuf>,
+) -> ExitCode {
     let jobs = match load_jobs_dir(jobs_dir) {
         Ok(jobs) => jobs,
         Err(errors) => {
@@ -921,7 +931,7 @@ fn queue_run(jobs_dir: &Path, state_dir: &Path, interval: u64, once: bool) -> Ex
         .with_log_dir(state_dir.join("logs"));
     let mut scheduler =
         match Scheduler::new(SysfsThermal::default(), runner, Limits::default(), jobs) {
-            Ok(s) => s,
+            Ok(s) => s.with_heavy_lock(heavy_lock),
             Err(err) => {
                 eprintln!("error: {err}");
                 return ExitCode::FAILURE;

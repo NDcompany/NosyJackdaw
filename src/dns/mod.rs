@@ -243,16 +243,15 @@ fn normalize_dns_name(raw: &str) -> String {
     raw.trim_end_matches('.').to_ascii_lowercase()
 }
 
+/// Map a hickory `NetError` to `LookupOutcome`; SERVFAIL and REFUSED map to `Failed`, never `NxDomain` or `NoData` (2026-12 studies).
 fn map_net_error<T>(err: &NetError) -> LookupOutcome<T> {
     match err {
         NetError::Timeout => LookupOutcome::Timeout,
-        NetError::Dns(HickoryDnsError::NoRecordsFound(nr)) => {
-            if nr.response_code == ResponseCode::NXDomain {
-                LookupOutcome::NxDomain
-            } else {
-                LookupOutcome::NoData
-            }
-        }
+        NetError::Dns(HickoryDnsError::NoRecordsFound(nr)) => match nr.response_code {
+            ResponseCode::NXDomain => LookupOutcome::NxDomain,
+            ResponseCode::NoError => LookupOutcome::NoData,
+            _ => LookupOutcome::Failed(err.to_string()),
+        },
         _ => LookupOutcome::Failed(err.to_string()),
     }
 }
@@ -378,5 +377,40 @@ mod tests {
         let servers = [IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))];
         let backend = HickoryBackend::new(&servers);
         assert!(backend.is_ok());
+    }
+
+    #[test]
+    fn map_net_error_distinguishes_nxdomain_nodata_and_servfail() {
+        use super::{map_net_error, LookupOutcome};
+        use hickory_resolver::net::{DnsError as HickoryDnsError, NetError, NoRecords};
+        use hickory_resolver::proto::op::{Query, ResponseCode};
+
+        let make_nr = |response_code| {
+            NetError::Dns(HickoryDnsError::NoRecordsFound(NoRecords::new(
+                Query::new(),
+                response_code,
+            )))
+        };
+
+        assert_eq!(
+            map_net_error::<Vec<String>>(&make_nr(ResponseCode::NXDomain)),
+            LookupOutcome::NxDomain
+        );
+        assert_eq!(
+            map_net_error::<Vec<String>>(&make_nr(ResponseCode::NoError)),
+            LookupOutcome::NoData
+        );
+        assert!(matches!(
+            map_net_error::<Vec<String>>(&make_nr(ResponseCode::ServFail)),
+            LookupOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            map_net_error::<Vec<String>>(&make_nr(ResponseCode::Refused)),
+            LookupOutcome::Failed(_)
+        ));
+        assert_eq!(
+            map_net_error::<Vec<String>>(&NetError::Timeout),
+            LookupOutcome::Timeout
+        );
     }
 }

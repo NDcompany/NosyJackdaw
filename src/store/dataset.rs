@@ -222,9 +222,32 @@ impl DatasetWriter {
         Ok(())
     }
 
-    /// Flush buffered rows, close any open part, and write the `DONE` marker.
+    /// Flush buffered rows, close any open part, verify part files, and write the `DONE` marker (2026-12 studies).
     pub fn finish(mut self) -> Result<DatasetSummary, StoreError> {
         self.sync_closed()?;
+
+        if self.total_parts > 0 {
+            let parts = list_parts(&self.dir)?;
+            if parts.len() != self.total_parts as usize {
+                return Err(StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "expected {} part files before DONE, found {}",
+                        self.total_parts,
+                        parts.len()
+                    ),
+                )));
+            }
+            for (_, path) in &parts {
+                let meta = fs::metadata(path)?;
+                if meta.len() == 0 {
+                    return Err(StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("part file {} is empty", path.display()),
+                    )));
+                }
+            }
+        }
 
         let summary = DatasetSummary {
             rows: self.total_rows,
@@ -933,5 +956,22 @@ mod tests {
         assert_eq!(reopened.closed_parts(), 1);
         let summary = reopened.finish().unwrap();
         assert_eq!(summary, DatasetSummary { rows: 3, parts: 1 });
+    }
+
+    #[test]
+    fn finish_fails_and_writes_no_done_when_part_missing() {
+        let dir = tempdir().unwrap();
+        let schema = sample_schema();
+        let mut writer =
+            DatasetWriter::create(dir.path(), schema, WriterOptions::default()).unwrap();
+        writer.append(make_row(1)).unwrap();
+        writer.sync_closed().unwrap();
+
+        let part = dir.path().join("part-000001.parquet");
+        assert!(part.is_file());
+        fs::remove_file(&part).unwrap();
+
+        assert!(writer.finish().is_err());
+        assert!(!dir.path().join("DONE").exists());
     }
 }

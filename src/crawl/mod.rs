@@ -1,7 +1,9 @@
 //! Crawl backend trait, options, and Parquet dataset runner.
 
 use std::fmt;
+use std::net::ToSocketAddrs;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::store::dataset::{
     ColType, Column, Dataset, DatasetSummary, DatasetWriter, HostProgress, Schema, Value,
@@ -84,6 +86,8 @@ pub enum CrawlError {
     Store(StoreError),
     /// Invalid input or incomplete prerequisite dataset.
     Input(String),
+    /// Transient local or resolver failure; caller should back off and retry (2026-12 studies).
+    Transient(String),
 }
 
 impl fmt::Display for CrawlError {
@@ -93,6 +97,7 @@ impl fmt::Display for CrawlError {
             CrawlError::Io(e) => write!(f, "io error: {e}"),
             CrawlError::Store(e) => write!(f, "store error: {e}"),
             CrawlError::Input(msg) => write!(f, "input error: {msg}"),
+            CrawlError::Transient(msg) => write!(f, "transient crawl error: {msg}"),
         }
     }
 }
@@ -102,7 +107,7 @@ impl std::error::Error for CrawlError {
         match self {
             CrawlError::Io(e) => Some(e),
             CrawlError::Store(e) => Some(e),
-            CrawlError::NotAvailable(_) | CrawlError::Input(_) => None,
+            CrawlError::NotAvailable(_) | CrawlError::Input(_) | CrawlError::Transient(_) => None,
         }
     }
 }
@@ -176,6 +181,63 @@ pub fn run_crawl<B: CrawlBackend>(
     )
 }
 
+const TRANSIENT_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(600),
+    Duration::from_secs(600),
+];
+
+fn default_canary_resolves() -> bool {
+    "example.com:443"
+        .to_socket_addrs()
+        .is_ok_and(|mut it| it.next().is_some())
+}
+
+fn fetch_with_transient_retries<B: CrawlBackend>(
+    b: &B,
+    host: &str,
+    opts: &CrawlOptions,
+    delays: &[Duration],
+    canary_wait: Duration,
+    canary_ok: &mut impl FnMut() -> bool,
+) -> Result<SiteCapture, CrawlError> {
+    let mut attempt = 0usize;
+    // Retries with the line up the whole time: past two, the fault is the site's own
+    // (its name servers time out), so stop instead of spending half an hour on it.
+    let mut line_up_streak = 0usize;
+    loop {
+        match b.fetch_site(host, opts) {
+            Err(CrawlError::Transient(msg)) if attempt < delays.len() && line_up_streak < 2 => {
+                let delay = delays[attempt];
+                attempt += 1;
+                eprintln!(
+                    "crawl: transient error for {host} ({msg}), retry {attempt}/{} in {:?}",
+                    delays.len(),
+                    delay
+                );
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let mut waited = false;
+                while !canary_ok() {
+                    waited = true;
+                    eprintln!(
+                        "crawl: canary example.com did not resolve, waiting {:?}",
+                        canary_wait
+                    );
+                    if !canary_wait.is_zero() {
+                        std::thread::sleep(canary_wait);
+                    }
+                }
+                line_up_streak = if waited { 0 } else { line_up_streak + 1 };
+            }
+            other => return other,
+        }
+    }
+}
+
 fn run_crawl_with_writer_opts<B: CrawlBackend>(
     b: &B,
     frame_dir: &Path,
@@ -184,6 +246,33 @@ fn run_crawl_with_writer_opts<B: CrawlBackend>(
     opts: &CrawlOptions,
     now: i64,
     writer_opts: WriterOptions,
+) -> Result<DatasetSummary, CrawlError> {
+    run_crawl_with_retry_opts(
+        b,
+        frame_dir,
+        out_dir,
+        html_store_root,
+        opts,
+        now,
+        writer_opts,
+        &TRANSIENT_RETRY_DELAYS,
+        Duration::from_secs(60),
+        default_canary_resolves,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_crawl_with_retry_opts<B: CrawlBackend>(
+    b: &B,
+    frame_dir: &Path,
+    out_dir: &Path,
+    html_store_root: &Path,
+    opts: &CrawlOptions,
+    now: i64,
+    writer_opts: WriterOptions,
+    retry_delays: &[Duration],
+    canary_wait: Duration,
+    mut canary_ok: impl FnMut() -> bool,
 ) -> Result<DatasetSummary, CrawlError> {
     if out_dir.join("DONE").is_file() {
         let existing = Dataset::open(out_dir)?;
@@ -226,7 +315,14 @@ fn run_crawl_with_writer_opts<B: CrawlBackend>(
             }
         };
 
-        match b.fetch_site(&host, opts) {
+        match fetch_with_transient_retries(
+            b,
+            &host,
+            opts,
+            retry_delays,
+            canary_wait,
+            &mut canary_ok,
+        ) {
             Ok(capture) => {
                 if capture.pages.is_empty() {
                     progress.before_host(&mut writer, host_num, 1)?;
@@ -261,6 +357,11 @@ fn run_crawl_with_writer_opts<B: CrawlBackend>(
                 progress.after_host(&mut writer, host_num, page_count)?;
             }
             Err(err @ CrawlError::NotAvailable(_)) => return Err(err),
+            Err(CrawlError::Transient(_)) => {
+                progress.before_host(&mut writer, host_num, 1)?;
+                append_placeholder_row(&mut writer, host, "temp_fail".to_string(), now)?;
+                progress.after_host(&mut writer, host_num, 1)?;
+            }
             Err(_) => {
                 progress.before_host(&mut writer, host_num, 1)?;
                 append_placeholder_row(&mut writer, host, "error".to_string(), now)?;
@@ -795,5 +896,129 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(mid_rows, expected_rows);
+    }
+
+    struct TransientBackend {
+        fail_times: usize,
+        calls: AtomicUsize,
+    }
+
+    impl CrawlBackend for TransientBackend {
+        fn fetch_site(&self, host: &str, _opts: &CrawlOptions) -> Result<SiteCapture, CrawlError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n < self.fail_times {
+                Err(CrawlError::Transient("line down".to_string()))
+            } else {
+                Ok(SiteCapture {
+                    host: host.to_string(),
+                    status: "ok".to_string(),
+                    pages: vec![CapturedPage {
+                        url: format!("https://{host}/"),
+                        http_status: Some(200),
+                        html: Some(b"<html>ok</html>".to_vec()),
+                        kind: "homepage".to_string(),
+                    }],
+                })
+            }
+        }
+    }
+
+    #[test]
+    fn transient_then_ok_retries_and_writes_no_placeholder() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let out_dir = dir.path().join("crawl");
+        let html_root = dir.path().join("html");
+        write_frame(
+            [Ok(FrameEntry {
+                host: "flaky.example.com".to_string(),
+                label: None,
+            })]
+            .into_iter(),
+            &frame_dir,
+            "test",
+        )
+        .unwrap();
+
+        let backend = TransientBackend {
+            fail_times: 2,
+            calls: AtomicUsize::new(0),
+        };
+        let mut canary_checks = 0usize;
+        let summary = super::run_crawl_with_retry_opts(
+            &backend,
+            &frame_dir,
+            &out_dir,
+            &html_root,
+            &CrawlOptions::default(),
+            100,
+            WriterOptions::default(),
+            &[Duration::ZERO; 5],
+            Duration::ZERO,
+            || {
+                canary_checks += 1;
+                canary_checks >= 2
+            },
+        )
+        .unwrap();
+
+        assert_eq!(summary.rows, 1);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 3);
+        let rows: Vec<_> = Dataset::open(&out_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][5], Value::Str("ok".to_string()));
+    }
+
+    #[test]
+    fn always_transient_writes_temp_fail_placeholder() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let out_dir = dir.path().join("crawl");
+        let html_root = dir.path().join("html");
+        write_frame(
+            [Ok(FrameEntry {
+                host: "down.example.com".to_string(),
+                label: None,
+            })]
+            .into_iter(),
+            &frame_dir,
+            "test",
+        )
+        .unwrap();
+
+        let backend = TransientBackend {
+            fail_times: 99,
+            calls: AtomicUsize::new(0),
+        };
+        let summary = super::run_crawl_with_retry_opts(
+            &backend,
+            &frame_dir,
+            &out_dir,
+            &html_root,
+            &CrawlOptions::default(),
+            100,
+            WriterOptions::default(),
+            &[Duration::ZERO; 5],
+            Duration::ZERO,
+            || true,
+        )
+        .unwrap();
+
+        assert_eq!(summary.rows, 1);
+        // Line up throughout: two retries, then temp_fail.
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 3);
+        let rows: Vec<_> = Dataset::open(&out_dir)
+            .unwrap()
+            .rows()
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][5], Value::Str("temp_fail".to_string()));
     }
 }

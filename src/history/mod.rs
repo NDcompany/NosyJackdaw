@@ -1,7 +1,9 @@
 //! Historical archive backend trait and Parquet dataset runner.
 
 use std::fmt;
+use std::net::ToSocketAddrs;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::store::dataset::{
     ColType, Column, Dataset, DatasetSummary, DatasetWriter, HostProgress, Schema, Value,
@@ -42,6 +44,8 @@ pub enum HistoryError {
     Store(StoreError),
     /// Invalid input, year range, or incomplete prerequisite dataset.
     Input(String),
+    /// Transient local or resolver failure; caller should back off and retry (2026-12 studies).
+    Transient(String),
 }
 
 impl fmt::Display for HistoryError {
@@ -51,6 +55,7 @@ impl fmt::Display for HistoryError {
             HistoryError::Io(e) => write!(f, "io error: {e}"),
             HistoryError::Store(e) => write!(f, "store error: {e}"),
             HistoryError::Input(msg) => write!(f, "input error: {msg}"),
+            HistoryError::Transient(msg) => write!(f, "transient history error: {msg}"),
         }
     }
 }
@@ -60,7 +65,9 @@ impl std::error::Error for HistoryError {
         match self {
             HistoryError::Io(e) => Some(e),
             HistoryError::Store(e) => Some(e),
-            HistoryError::NotAvailable(_) | HistoryError::Input(_) => None,
+            HistoryError::NotAvailable(_) | HistoryError::Input(_) | HistoryError::Transient(_) => {
+                None
+            }
         }
     }
 }
@@ -159,6 +166,44 @@ pub fn run_history<B: HistoryBackend>(
     )
 }
 
+const TRANSIENT_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+    Duration::from_secs(300),
+    Duration::from_secs(600),
+    Duration::from_secs(600),
+];
+
+fn captures_with_transient_retries<B: HistoryBackend>(
+    b: &B,
+    host: &str,
+    from_year: i32,
+    to_year: i32,
+) -> Result<Vec<Capture>, HistoryError> {
+    let mut attempt = 0usize;
+    loop {
+        match b.captures(host, from_year, to_year) {
+            Err(HistoryError::Transient(msg)) if attempt < TRANSIENT_RETRY_DELAYS.len() => {
+                let delay = TRANSIENT_RETRY_DELAYS[attempt];
+                attempt += 1;
+                eprintln!(
+                    "history: transient error for {host} ({msg}), retry {attempt}/{} in {:?}",
+                    TRANSIENT_RETRY_DELAYS.len(),
+                    delay
+                );
+                std::thread::sleep(delay);
+                while !"example.com:443"
+                    .to_socket_addrs()
+                    .is_ok_and(|mut it| it.next().is_some())
+                {
+                    std::thread::sleep(Duration::from_secs(60));
+                }
+            }
+            other => return other,
+        }
+    }
+}
+
 fn run_history_with_writer_opts<B: HistoryBackend>(
     b: &B,
     frame_dir: &Path,
@@ -211,7 +256,7 @@ fn run_history_with_writer_opts<B: HistoryBackend>(
             }
         };
 
-        match b.captures(&host, from_year, to_year) {
+        match captures_with_transient_retries(b, &host, from_year, to_year) {
             Ok(captures) => {
                 let cap_count = captures.len();
                 progress.before_host(&mut writer, host_num, cap_count)?;
@@ -231,6 +276,17 @@ fn run_history_with_writer_opts<B: HistoryBackend>(
                 progress.after_host(&mut writer, host_num, cap_count)?;
             }
             Err(err @ HistoryError::NotAvailable(_)) => return Err(err),
+            Err(HistoryError::Transient(_)) => {
+                progress.before_host(&mut writer, host_num, 1)?;
+                writer.append(vec![
+                    Value::Str(host),
+                    Value::Str(String::new()),
+                    Value::Str(String::new()),
+                    Value::Str("temp_fail".to_string()),
+                    Value::Null,
+                ])?;
+                progress.after_host(&mut writer, host_num, 1)?;
+            }
             Err(_) => {
                 progress.before_host(&mut writer, host_num, 1)?;
                 writer.append(vec![

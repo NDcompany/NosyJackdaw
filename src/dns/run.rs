@@ -3,6 +3,7 @@
 use std::net::IpAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::store::dataset::{
     ColType, Column, Dataset, DatasetSummary, DatasetWriter, Row, Schema, Value, WriterOptions,
@@ -178,6 +179,27 @@ pub async fn collect_host<B: DnsBackend>(b: &B, host: &str, now: i64) -> DnsReco
     }
 }
 
+/// Options controlling [`run_dns_with_options`], including canary health checks (2026-12 studies).
+#[derive(Debug, Clone)]
+pub struct DnsRunOptions {
+    /// Two canary hostnames checked when a chunk exceeds 20% temporary failures.
+    pub canaries: [String; 2],
+    /// Wait interval between canary checks when neither canary resolves.
+    pub canary_wait: Duration,
+    /// Parquet writer options for the output dataset.
+    pub writer_opts: WriterOptions,
+}
+
+impl Default for DnsRunOptions {
+    fn default() -> Self {
+        Self {
+            canaries: ["example.com".to_string(), "wikipedia.org".to_string()],
+            canary_wait: Duration::from_secs(60),
+            writer_opts: WriterOptions::default(),
+        }
+    }
+}
+
 /// Stream hosts from `frame_dir` in chunks, collect DNS records, and write `out_dir`.
 ///
 /// Writes exactly one row per input host in input order, so on resume after a crash it skips
@@ -189,16 +211,17 @@ pub async fn run_dns<B: DnsBackend + 'static>(
     now: i64,
     chunk: usize,
 ) -> Result<DatasetSummary, DnsError> {
-    run_dns_with_writer_opts(b, frame_dir, out_dir, now, chunk, WriterOptions::default()).await
+    run_dns_with_options(b, frame_dir, out_dir, now, chunk, DnsRunOptions::default()).await
 }
 
-async fn run_dns_with_writer_opts<B: DnsBackend + 'static>(
+/// Stream hosts from `frame_dir` in chunks with explicit [`DnsRunOptions`].
+pub async fn run_dns_with_options<B: DnsBackend + 'static>(
     b: Arc<B>,
     frame_dir: &Path,
     out_dir: &Path,
     now: i64,
     chunk: usize,
-    writer_opts: WriterOptions,
+    opts: DnsRunOptions,
 ) -> Result<DatasetSummary, DnsError> {
     if chunk == 0 {
         return Err(DnsError::Input(
@@ -228,7 +251,7 @@ async fn run_dns_with_writer_opts<B: DnsBackend + 'static>(
         .position(|c| c.name == "host")
         .ok_or_else(|| DnsError::Input("frame dataset missing host column".to_string()))?;
 
-    let mut writer = DatasetWriter::create(out_dir, dns_schema(), writer_opts)?;
+    let mut writer = DatasetWriter::create(out_dir, dns_schema(), opts.writer_opts)?;
     let skip_rows = writer.rows_written();
     let mut buf = Vec::with_capacity(chunk);
 
@@ -247,48 +270,126 @@ async fn run_dns_with_writer_opts<B: DnsBackend + 'static>(
         };
         buf.push(host);
         if buf.len() >= chunk {
-            process_chunk(&b, &mut buf, now, &mut writer).await?;
+            process_chunk(&b, &mut buf, now, &opts, &mut writer).await?;
         }
     }
 
     if !buf.is_empty() {
-        process_chunk(&b, &mut buf, now, &mut writer).await?;
+        process_chunk(&b, &mut buf, now, &opts, &mut writer).await?;
     }
 
     Ok(writer.finish()?)
 }
 
-async fn process_chunk<B: DnsBackend + 'static>(
-    b: &Arc<B>,
-    hosts: &mut Vec<String>,
+#[cfg(test)]
+async fn run_dns_with_writer_opts<B: DnsBackend + 'static>(
+    b: Arc<B>,
+    frame_dir: &Path,
+    out_dir: &Path,
     now: i64,
-    writer: &mut DatasetWriter,
-) -> Result<(), DnsError> {
+    chunk: usize,
+    writer_opts: WriterOptions,
+) -> Result<DatasetSummary, DnsError> {
+    let opts = DnsRunOptions {
+        writer_opts,
+        ..DnsRunOptions::default()
+    };
+    run_dns_with_options(b, frame_dir, out_dir, now, chunk, opts).await
+}
+
+async fn collect_chunk_records<B: DnsBackend + 'static>(
+    b: &Arc<B>,
+    hosts: Vec<String>,
+    now: i64,
+) -> Result<Vec<DnsRecord>, DnsError> {
     let mut handles = Vec::with_capacity(hosts.len());
-    for host in hosts.drain(..) {
+    for host in hosts {
         let backend = Arc::clone(b);
         handles.push(tokio::spawn(async move {
             collect_host(backend.as_ref(), &host, now).await
         }));
     }
 
+    let mut recs = Vec::with_capacity(handles.len());
     for handle in handles {
         let rec = handle
             .await
             .map_err(|e| DnsError::Input(format!("dns task failed: {e}")))?;
+        recs.push(rec);
+    }
+    Ok(recs)
+}
+
+fn has_temp_fail(rec: &DnsRecord) -> bool {
+    [
+        rec.txt_status.as_str(),
+        rec.dmarc_status.as_str(),
+        rec.mx_status.as_str(),
+        rec.ns_status.as_str(),
+        rec.addr_status.as_str(),
+    ]
+    .contains(&"temp_fail")
+}
+
+async fn wait_for_canaries<B: DnsBackend>(b: &B, opts: &DnsRunOptions) {
+    loop {
+        let (c1, c2) = tokio::join!(b.addrs(&opts.canaries[0]), b.addrs(&opts.canaries[1]));
+        if matches!(c1, LookupOutcome::Found(_)) || matches!(c2, LookupOutcome::Found(_)) {
+            return;
+        }
+        eprintln!(
+            "dns: canaries ({}, {}) did not resolve, waiting {:?}",
+            opts.canaries[0], opts.canaries[1], opts.canary_wait
+        );
+        if !opts.canary_wait.is_zero() {
+            tokio::time::sleep(opts.canary_wait).await;
+        }
+    }
+}
+
+async fn process_chunk<B: DnsBackend + 'static>(
+    b: &Arc<B>,
+    hosts: &mut Vec<String>,
+    now: i64,
+    opts: &DnsRunOptions,
+    writer: &mut DatasetWriter,
+) -> Result<(), DnsError> {
+    let batch: Vec<String> = std::mem::take(hosts);
+    let mut recs = collect_chunk_records(b, batch, now).await?;
+
+    let temp_fail_count = recs.iter().filter(|r| has_temp_fail(r)).count();
+    if !recs.is_empty() && temp_fail_count * 100 > recs.len() * 20 {
+        wait_for_canaries(b.as_ref(), opts).await;
+        let retry_indices: Vec<usize> = recs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| has_temp_fail(r))
+            .map(|(i, _)| i)
+            .collect();
+        let retry_hosts: Vec<String> = retry_indices
+            .iter()
+            .map(|&i| recs[i].host.clone())
+            .collect();
+        let redone = collect_chunk_records(b, retry_hosts, now).await?;
+        for (idx, rec) in retry_indices.into_iter().zip(redone) {
+            recs[idx] = rec;
+        }
+    }
+
+    for rec in recs {
         writer.append(rec.to_row()?)?;
     }
 
     Ok(())
 }
 
+/// Map a lookup outcome to its dataset status string; temporary failures write `temp_fail` (2026-12 studies).
 fn outcome_status<T>(outcome: &LookupOutcome<T>) -> &'static str {
     match outcome {
         LookupOutcome::Found(_) => "ok",
         LookupOutcome::NoData => "nodata",
         LookupOutcome::NxDomain => "nxdomain",
-        LookupOutcome::Timeout => "timeout",
-        LookupOutcome::Failed(_) => "failed",
+        LookupOutcome::Timeout | LookupOutcome::Failed(_) => "temp_fail",
     }
 }
 
@@ -648,5 +749,82 @@ mod tests {
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(mid_rows, expected_rows);
+    }
+
+    struct CanaryRecoverBackend {
+        canary_checks: std::sync::atomic::AtomicUsize,
+    }
+
+    impl DnsBackend for CanaryRecoverBackend {
+        async fn txt(&self, name: &str) -> LookupOutcome<Vec<String>> {
+            if name.starts_with("bad-") && self.canary_checks.load(Ordering::SeqCst) < 2 {
+                LookupOutcome::Failed("servfail".to_string())
+            } else {
+                LookupOutcome::Found(vec!["v=spf1 -all".to_string()])
+            }
+        }
+
+        async fn mx(&self, _name: &str) -> LookupOutcome<Vec<(u16, String)>> {
+            LookupOutcome::NoData
+        }
+
+        async fn ns(&self, _name: &str) -> LookupOutcome<Vec<String>> {
+            LookupOutcome::NoData
+        }
+
+        async fn addrs(&self, name: &str) -> LookupOutcome<Vec<IpAddr>> {
+            if name == "example.com" || name == "wikipedia.org" {
+                let n = self.canary_checks.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    LookupOutcome::Timeout
+                } else {
+                    LookupOutcome::Found(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
+                }
+            } else {
+                LookupOutcome::NoData
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn canary_down_then_up_waits_and_redoes_temp_fail_hosts() {
+        let dir = tempdir().unwrap();
+        let frame_dir = dir.path().join("frame");
+        let out_dir = dir.path().join("dns");
+
+        let entries: Vec<_> = (0..4)
+            .map(|i| {
+                Ok(FrameEntry {
+                    host: if i < 2 {
+                        format!("bad-{i}.example.com")
+                    } else {
+                        format!("ok-{i}.example.com")
+                    },
+                    label: None,
+                })
+            })
+            .collect();
+        write_frame(entries.into_iter(), &frame_dir, "test").unwrap();
+
+        let backend = Arc::new(CanaryRecoverBackend {
+            canary_checks: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let opts = super::DnsRunOptions::default();
+        let start = tokio::time::Instant::now();
+        let summary =
+            super::run_dns_with_options(Arc::clone(&backend), &frame_dir, &out_dir, 123, 4, opts)
+                .await
+                .unwrap();
+
+        assert_eq!(summary.rows, 4);
+        assert!(start.elapsed() >= std::time::Duration::from_secs(60));
+
+        let ds = Dataset::open(&out_dir).unwrap();
+        let rows: Vec<_> = ds.rows().unwrap().map(|r| r.unwrap()).collect();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0][0], Value::Str("bad-0.example.com".to_string()));
+        assert_eq!(rows[0][10], Value::Str("ok".to_string()));
+        assert_eq!(rows[1][0], Value::Str("bad-1.example.com".to_string()));
+        assert_eq!(rows[1][10], Value::Str("ok".to_string()));
     }
 }

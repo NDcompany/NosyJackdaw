@@ -105,6 +105,66 @@ fn read_index(dir: &Path) -> io::Result<Vec<IndexRow>> {
     Ok(rows)
 }
 
+/// Check ShoutingToad crawl output for crashes, empty batches, or all-temporary local errors (2026-12 studies).
+fn check_crawl_output(
+    exit_code: i32,
+    pages_dir: &Path,
+    out_dir: &Path,
+    has_pages: bool,
+) -> Result<(), CrawlError> {
+    if exit_code != 0 {
+        return Err(CrawlError::Transient(format!(
+            "shouting-toad exited with status {exit_code}"
+        )));
+    }
+    let internal_path = out_dir.join("internal.csv");
+    if !internal_path.is_file() {
+        if !has_pages {
+            return Err(CrawlError::Transient(format!(
+                "shouting-toad wrote no pages in {} and no internal.csv in {}",
+                pages_dir.display(),
+                out_dir.display()
+            )));
+        }
+        return Ok(());
+    }
+
+    let mut rdr = csv::ReaderBuilder::new()
+        .flexible(true)
+        .from_path(&internal_path)
+        .map_err(io::Error::other)?;
+    let headers = rdr.headers().map_err(io::Error::other)?.clone();
+    let err_idx = headers.iter().position(|h| h == "Error Class");
+    let status_idx = headers.iter().position(|h| h == "Status");
+
+    let mut row_count = 0usize;
+    let mut local_err_count = 0usize;
+    for rec in rdr.records() {
+        let rec = rec.map_err(io::Error::other)?;
+        row_count += 1;
+        let err_class = err_idx.and_then(|i| rec.get(i)).unwrap_or("").trim();
+        let status = status_idx.and_then(|i| rec.get(i)).unwrap_or("");
+        if err_class == "dns_temporary"
+            || status.contains("Temporary failure in name resolution")
+            || status.contains("os error 22")
+        {
+            local_err_count += 1;
+        }
+    }
+
+    if row_count == 0 && !has_pages {
+        return Err(CrawlError::Transient(
+            "shouting-toad wrote no pages and an empty internal.csv".to_string(),
+        ));
+    }
+    if row_count > 0 && local_err_count == row_count {
+        return Err(CrawlError::Transient(
+            "all crawled rows failed with local/temporary DNS errors".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Read a saved page, un-gzipping `.gz` files (the `--save-html` store).
 fn read_page(path: &Path) -> io::Result<Vec<u8>> {
     let bytes = fs::read(path)?;
@@ -175,7 +235,7 @@ impl CrawlBackend for StCrawl {
             "--no-ai-bots",
             "--no-tech",
             "--exports",
-            "hosts",
+            "hosts,internal",
             "--quiet",
             "--threads",
             "2",
@@ -185,16 +245,21 @@ impl CrawlBackend for StCrawl {
         if opts.max_pages > 1 {
             args.extend(["--per-site-pages", &extra]);
         }
-        match run(bin, dir, &args) {
-            Ok(_) => {}
+        let exit_code = match run(bin, dir, &args) {
+            Ok(code) => code,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(CrawlError::NotAvailable(NOT_FOUND.to_string()))
             }
             Err(e) => return Err(e.into()),
-        }
+        };
+
+        let pages_dir = dir.join("pages");
+        let out_dir = dir.join("out");
+        let index_rows = read_index(&pages_dir)?;
+        check_crawl_output(exit_code, &pages_dir, &out_dir, !index_rows.is_empty())?;
 
         let mut pages = Vec::new();
-        for (i, (url, status, file, _)) in read_index(&dir.join("pages"))?.into_iter().enumerate() {
+        for (i, (url, status, file, _)) in index_rows.into_iter().enumerate() {
             pages.push(CapturedPage {
                 url,
                 http_status: status,
@@ -264,6 +329,11 @@ impl HistoryBackend for StHistory {
                     return Err(HistoryError::NotAvailable(
                         "archive.org rate limit reached; rerun later to resume".to_string(),
                     ))
+                }
+                Ok(code) if code != 0 => {
+                    return Err(HistoryError::Transient(format!(
+                        "shouting-toad wayback exited with status {code}"
+                    )))
                 }
                 Ok(_) => {}
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -339,5 +409,40 @@ mod tests {
             h.captures("a.example", 2020, 2020),
             Err(HistoryError::NotAvailable(_))
         ));
+    }
+
+    #[test]
+    fn empty_crawl_output_and_dns_temporary_internal_csv_are_transient() {
+        let dir = tempfile::tempdir().unwrap();
+        let pages_dir = dir.path().join("pages");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&pages_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+
+        assert!(matches!(
+            check_crawl_output(0, &pages_dir, &out_dir, false),
+            Err(CrawlError::Transient(_))
+        ));
+        assert!(matches!(
+            check_crawl_output(1, &pages_dir, &out_dir, true),
+            Err(CrawlError::Transient(_))
+        ));
+
+        fs::write(
+            out_dir.join("internal.csv"),
+            "Address,Status,Error Class\nhttps://a.example/,DNS error,dns_temporary\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_crawl_output(0, &pages_dir, &out_dir, false),
+            Err(CrawlError::Transient(_))
+        ));
+
+        fs::write(
+            out_dir.join("internal.csv"),
+            "Address,Status,Error Class\nhttps://a.example/,DNS error,dns_nxdomain\n",
+        )
+        .unwrap();
+        assert!(check_crawl_output(0, &pages_dir, &out_dir, false).is_ok());
     }
 }

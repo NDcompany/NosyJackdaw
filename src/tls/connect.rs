@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io::ErrorKind;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use tokio_rustls::TlsConnector;
 use super::TlsError;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(8);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Outcome of a single TLS handshake observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,6 +62,7 @@ pub trait TlsBackend: Send + Sync {
 /// Live TLS backend powered by `tokio-rustls` and `webpki-roots`.
 pub struct RustlsBackend {
     timeout: Duration,
+    connect_timeout: Duration,
     verifier: Arc<WebPkiServerVerifier>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
@@ -79,6 +82,7 @@ impl RustlsBackend {
 
         Ok(Self {
             timeout,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             verifier,
             provider,
         })
@@ -88,15 +92,20 @@ impl RustlsBackend {
     pub fn with_default_timeout() -> Result<Self, TlsError> {
         Self::new(DEFAULT_TIMEOUT)
     }
-}
 
-impl TlsBackend for RustlsBackend {
-    async fn observe(&self, host: &str, port: u16) -> TlsOutcome {
-        let server_name = match ServerName::try_from(host.to_string()) {
-            Ok(name) => name,
-            Err(err) => return TlsOutcome::Failed(format!("invalid server name: {err}")),
-        };
+    /// Set the per-address TCP connect timeout (default 4 seconds, 2026-12 studies).
+    pub fn with_connect_timeout(mut self, connect_timeout: Duration) -> Self {
+        self.connect_timeout = connect_timeout;
+        self
+    }
 
+    /// Connect to each resolved address in turn with `connect_timeout`, completing the handshake
+    /// within the overall `timeout` (2026-12 studies).
+    async fn observe_addrs(
+        &self,
+        server_name: ServerName<'static>,
+        addrs: &[SocketAddr],
+    ) -> TlsOutcome {
         let result_slot = Arc::new(Mutex::new(None));
         let observing = Arc::new(ObservingVerifier {
             inner: Arc::clone(&self.verifier),
@@ -116,12 +125,9 @@ impl TlsBackend for RustlsBackend {
         let connector = TlsConnector::from(Arc::new(config));
 
         let fut = async {
-            let stream = match TcpStream::connect((host, port)).await {
+            let stream = match connect_any(addrs, self.connect_timeout).await {
                 Ok(s) => s,
-                Err(err) if err.kind() == ErrorKind::ConnectionRefused => {
-                    return TlsOutcome::Refused;
-                }
-                Err(err) => return TlsOutcome::Failed(err.to_string()),
+                Err(outcome) => return outcome,
             };
 
             let mut tls_stream = match connector.connect(server_name, stream).await {
@@ -174,6 +180,49 @@ impl TlsBackend for RustlsBackend {
             Ok(outcome) => outcome,
             Err(_) => TlsOutcome::Timeout,
         }
+    }
+}
+
+async fn connect_any(
+    addrs: &[SocketAddr],
+    per_addr_timeout: Duration,
+) -> Result<TcpStream, TlsOutcome> {
+    let mut last_err = None;
+    for &addr in addrs {
+        match tokio::time::timeout(per_addr_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(err)) if err.kind() == ErrorKind::ConnectionRefused => {
+                last_err = Some(TlsOutcome::Refused);
+            }
+            Ok(Err(err)) => {
+                last_err = Some(TlsOutcome::Failed(err.to_string()));
+            }
+            Err(_) => {
+                last_err = Some(TlsOutcome::Timeout);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| TlsOutcome::Failed("no addresses resolved".to_string())))
+}
+
+impl TlsBackend for RustlsBackend {
+    async fn observe(&self, host: &str, port: u16) -> TlsOutcome {
+        let server_name = match ServerName::try_from(host.to_string()) {
+            Ok(name) => name,
+            Err(err) => return TlsOutcome::Failed(format!("invalid server name: {err}")),
+        };
+
+        let addrs: Vec<SocketAddr> =
+            match tokio::time::timeout(self.timeout, tokio::net::lookup_host((host, port))).await {
+                Ok(Ok(resolved)) => resolved.collect(),
+                Ok(Err(err)) => return TlsOutcome::Failed(err.to_string()),
+                Err(_) => return TlsOutcome::Timeout,
+            };
+        if addrs.is_empty() {
+            return TlsOutcome::Failed("no addresses resolved".to_string());
+        }
+
+        self.observe_addrs(server_name, &addrs).await
     }
 }
 
@@ -331,5 +380,43 @@ mod tests {
         assert_eq!(outcome, TlsOutcome::Timeout);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn observe_failover_tries_second_address_when_first_fails() {
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let (cert_der, key_der) = self_signed_localhost();
+        let server_config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let _ = tls.shutdown().await;
+        });
+
+        let backend = RustlsBackend::new(Duration::from_secs(5))
+            .unwrap()
+            .with_connect_timeout(Duration::from_secs(1));
+        let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string()).unwrap();
+        let outcome = backend
+            .observe_addrs(server_name, &[dead_addr, live_addr])
+            .await;
+        server.await.unwrap();
+
+        assert!(matches!(outcome, TlsOutcome::Handshake(_)));
     }
 }
