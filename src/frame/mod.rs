@@ -1,6 +1,7 @@
 //! Target frame construction, normalization, classification, and storage.
 
 pub mod classify;
+pub mod list_api;
 pub mod sources;
 
 use std::fmt;
@@ -236,6 +237,31 @@ pub fn build_frame_source(
                 job.frame.limit,
             )?;
             Ok((iter, "osm"))
+        }
+        FrameSource::ListApi => {
+            let f = &job.frame;
+            let need = |v: &Option<String>, k: &str| {
+                v.clone()
+                    .ok_or_else(|| FrameError::Input(format!("missing frame.{k}")))
+            };
+            let range = list_api::parse_range(f.range.as_deref().unwrap_or_default())
+                .map_err(FrameError::Input)?;
+            let cfg = list_api::ListApi {
+                url: need(&f.url, "url")?,
+                range,
+                per_page: f.per_page.unwrap_or(100),
+                max_page: f.max_page.unwrap_or(u64::MAX),
+                items: f.items.clone().unwrap_or_else(|| "/".to_string()),
+                url_field: need(&f.url_field, "url_field")?,
+                label_field: f.label_field.clone(),
+                min_interval: std::time::Duration::from_secs(f.min_interval_secs.unwrap_or(1)),
+            };
+            let iter = list_api::list_api_source(&data_dir.join(&job.id), cfg)?;
+            let iter: FrameIter = match f.limit {
+                Some(n) => Box::new(iter.take(n as usize)),
+                None => iter,
+            };
+            Ok((iter, "list_api"))
         }
     }
 }

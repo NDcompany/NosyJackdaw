@@ -330,6 +330,13 @@ mod unix_tests {
                 min_interval_secs: None,
                 max_split_depth: None,
                 label_column: None,
+                url: None,
+                range: None,
+                per_page: None,
+                max_page: None,
+                items: None,
+                url_field: None,
+                label_field: None,
                 limit: None,
             },
             schedule: Schedule {

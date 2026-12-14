@@ -109,6 +109,20 @@ pub struct Frame {
     /// With `source = "file"`: lines are tab-separated, the host is column 1 and the label
     /// (candidate classes, comma-separated) is this column, counted from 1.
     pub label_column: Option<usize>,
+    /// List API URL with `{lo}`, `{hi}`, `{page}` and optional `{per_page}` when `source = "list_api"`.
+    pub url: Option<String>,
+    /// Range searched by a list API: two dates (YYYY-MM-DD) or two integers.
+    pub range: Option<Vec<String>>,
+    /// Items per page asked of a list API (default 100).
+    pub per_page: Option<u64>,
+    /// Last page number a list API serves; a full last page splits the range in half.
+    pub max_page: Option<u64>,
+    /// JSON pointer to the item array of a list API answer (default `/`, the answer itself).
+    pub items: Option<String>,
+    /// JSON pointer, inside a list API item, to the URL or host that becomes the frame host.
+    pub url_field: Option<String>,
+    /// Optional JSON pointer, inside a list API item, to its label.
+    pub label_field: Option<String>,
 }
 
 /// Supported sources for building a job's domain frame.
@@ -123,6 +137,8 @@ pub enum FrameSource {
     CommonCrawl,
     /// Query OpenStreetMap via Overpass API.
     Osm,
+    /// Page through a list API, splitting its range under the API's result cap.
+    ListApi,
 }
 
 /// Schedule configuration for a job.
@@ -396,6 +412,28 @@ impl Job {
                         "frame.source = \"common_crawl\" requires uses_common_crawl = true"
                             .to_string(),
                     );
+                }
+            }
+            FrameSource::ListApi => {
+                match self.frame.url.as_deref() {
+                    Some(u) if ["{lo}", "{hi}", "{page}"].iter().all(|k| u.contains(k)) => {}
+                    _ => errors.push(
+                        "frame.url must hold {lo}, {hi} and {page} when frame.source = \"list_api\""
+                            .to_string(),
+                    ),
+                }
+                if let Err(e) = crate::frame::list_api::parse_range(
+                    self.frame.range.as_deref().unwrap_or_default(),
+                ) {
+                    errors.push(e);
+                }
+                if self.frame.url_field.is_none() {
+                    errors.push(
+                        "frame.url_field is required when frame.source = \"list_api\"".to_string(),
+                    );
+                }
+                if self.frame.per_page == Some(0) || self.frame.max_page == Some(0) {
+                    errors.push("frame.per_page and frame.max_page must be at least 1".to_string());
                 }
             }
             FrameSource::Osm => {

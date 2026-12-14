@@ -109,6 +109,28 @@ pub enum Commands {
         #[command(subcommand)]
         command: HandcheckCommands,
     },
+    /// Sort URLs into alive, parked, gone, blocked, error or temp_fail from ShoutingToad list
+    /// output (internal.csv), following redirects through the same files.
+    Linkstate {
+        /// ShoutingToad internal.csv files (repeatable).
+        #[arg(long = "internal", value_name = "CSV", required = true)]
+        internal: Vec<PathBuf>,
+        /// Directory for the link-state dataset (url, final_url, state, status_code, reason).
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// URLs to report, one per line (default: every address in the files).
+        #[arg(long, value_name = "FILE")]
+        urls: Option<PathBuf>,
+        /// URL ending that must be served as plain text, such as .txt for llms.txt (repeatable).
+        #[arg(long = "text-only-suffix", value_name = "SUFFIX")]
+        text_only_suffix: Vec<String>,
+    },
+    /// Take snapshots of data that lives in a git repository.
+    Snapshot {
+        /// Snapshot subcommand to run.
+        #[command(subcommand)]
+        command: SnapshotCommands,
+    },
     /// Build HTML, SVG, CSV, and text reports from study outputs.
     Report {
         /// Report subcommand to run.
@@ -341,6 +363,33 @@ pub enum ClassifyCommands {
         /// instead of the job's crawl; sites are keyed by registered domain (repeatable).
         #[arg(long = "from-shoutingtoad", value_name = "FILE")]
         from_shoutingtoad: Vec<PathBuf>,
+    },
+}
+
+/// Subcommands under `nosyjackdaw snapshot`.
+#[derive(Debug, Subcommand)]
+pub enum SnapshotCommands {
+    /// Save some files of a git repository as they were at the end of each month, one tar per
+    /// month, plus snapshots.csv. Months already saved are skipped.
+    Git {
+        /// Repository URL or local path (cloned once, bare, into DIR/repo.git).
+        #[arg(long, value_name = "URL_OR_PATH")]
+        repo: String,
+        /// File or folder to keep (repeatable).
+        #[arg(long = "path", value_name = "PATH", required = true)]
+        paths: Vec<String>,
+        /// First month, YYYY-MM.
+        #[arg(long, value_name = "YYYY-MM")]
+        from: String,
+        /// Last month, YYYY-MM.
+        #[arg(long, value_name = "YYYY-MM")]
+        to: String,
+        /// Output directory.
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Branch to follow (default: the repository's default branch).
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
     },
 }
 
@@ -675,6 +724,60 @@ pub fn run(cli: Cli) -> ExitCode {
                 out_dir,
             } => report_build(&report, &analysis_dir, &out_dir),
         },
+        Commands::Linkstate {
+            internal,
+            out,
+            urls,
+            text_only_suffix,
+        } => {
+            let files: Vec<&Path> = internal.iter().map(PathBuf::as_path).collect();
+            match crate::linkstate::run_linkstate(&files, urls.as_deref(), &text_only_suffix, &out)
+            {
+                Ok((sum, counts)) => {
+                    for (state, n) in counts {
+                        println!("{state}\t{n}");
+                    }
+                    println!("rows={} into {}", sum.rows, out.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Snapshot {
+            command:
+                SnapshotCommands::Git {
+                    repo,
+                    paths,
+                    from,
+                    to,
+                    out,
+                    branch,
+                },
+        } => {
+            match crate::snapshot::snapshot_git(&repo, &paths, &from, &to, branch.as_deref(), &out)
+            {
+                Ok(snaps) => {
+                    for s in &snaps {
+                        let note = if s.new { "saved" } else { "already saved" };
+                        println!(
+                            "{}\t{}\t{}\t{note}",
+                            s.month,
+                            &s.commit[..12.min(s.commit.len())],
+                            s.date
+                        );
+                    }
+                    println!("{} months into {}", snaps.len(), out.display());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Mcp {
             jobs_dir,
             state_dir,
@@ -1317,6 +1420,12 @@ fn frame_build(
                 let skipped_now = count_lines(&skipped_path).saturating_sub(skipped_before);
                 println!(
                     "rows={} parts={} osm_skipped={skipped_now}",
+                    summary.rows, summary.parts
+                );
+            } else if job.frame.source == FrameSource::ListApi {
+                let capped = count_lines(&data_dir.join(&job.id).join("list-api-capped.txt"));
+                println!(
+                    "rows={} parts={} list_api_capped={capped}",
                     summary.rows, summary.parts
                 );
             } else {

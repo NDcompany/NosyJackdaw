@@ -12,7 +12,7 @@ It is built by N&D Co. and is the sister tool of [ShoutingToad](https://github.c
 
 | Stage | What it records |
 |---|---|
-| `frame` | The list of sites to study: from a file (with an optional label column), from a past job's results, sampled from the Common Crawl host graph with simple rules, or the websites of places in OpenStreetMap (Overpass), with areas split in four when a query times out |
+| `frame` | The list of sites to study: from a file (with an optional label column), from a past job's results, sampled from the Common Crawl host graph with simple rules, the websites of places in OpenStreetMap (Overpass), with areas split in four when a query times out, or the homepages listed by a package or repository API, with the query's range split in half until each part fits under the API's cap |
 | `dns` | SPF, DMARC, MX, NS and A records, with a concurrency limit, a rate limit and a cache |
 | `tls` | Certificate issuer, validity dates, names and protocol, one handshake per host |
 | `crawl` | Homepages and key inner pages, through ShoutingToad, HTML kept in a compressed store |
@@ -22,6 +22,8 @@ It is built by N&D Co. and is the sister tool of [ShoutingToad](https://github.c
 Then:
 
 - `analyze` runs SQL over the collected datasets with embedded DuckDB. Queries are read-only and a study file can hold many of them.
+- `linkstate` reads ShoutingToad list-mode output and sorts each URL into alive, parked, gone, blocked, error or temp_fail, following redirects, and catches a `.txt` address answered with an HTML page.
+- `snapshot git` saves some files of a git repository as they were at the end of each month, for studies of public data repositories.
 - `report` turns a study's results into HTML with SVG charts, CSV files and a plain-text summary.
 - `queue` runs jobs on a schedule: one heavy job and one Common Crawl reader at a time, a thermal guard that pauses work when the machine runs hot, pause, resume and stop controls, per-job logs, and systemd unit files for unattended Linux machines. Every stage resumes after a crash.
 - `mcp` serves 13 tools over the Model Context Protocol (stdio, or HTTP on localhost with a bearer token), so an AI agent can list jobs, check the queue, preview frames, run analyses and build reports.
