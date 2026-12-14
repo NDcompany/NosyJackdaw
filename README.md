@@ -12,12 +12,12 @@ It is built by N&D Co. and is the sister tool of [ShoutingToad](https://github.c
 
 | Stage | What it records |
 |---|---|
-| `frame` | The list of sites to study: from a file, from a past job's results, or sampled from the Common Crawl host graph with simple rules |
+| `frame` | The list of sites to study: from a file (with an optional label column), from a past job's results, sampled from the Common Crawl host graph with simple rules, or the websites of places in OpenStreetMap (Overpass), with areas split in four when a query times out |
 | `dns` | SPF, DMARC, MX, NS and A records, with a concurrency limit, a rate limit and a cache |
 | `tls` | Certificate issuer, validity dates, names and protocol, one handshake per host |
 | `crawl` | Homepages and key inner pages, through ShoutingToad, HTML kept in a compressed store |
 | `history` | Past captures of each site from the Wayback Machine, through ShoutingToad (experimental: not yet tested against the live archive) |
-| `classify` | Each stored homepage sorted into a class by regex rules (`page`, `not`, `need`, `common_not`, sibling classes tried first, parked and for-sale pages caught from their text), re-run after every rule fix with no re-crawl |
+| `classify` | Each stored homepage sorted into a class by regex rules (`page`, `not`, `need`, `common_not`, sibling classes tried first, parked and for-sale pages caught from their text), re-run after every rule fix with no re-crawl. It also reads ShoutingToad crawl files directly (`--from-shoutingtoad`) |
 
 Then:
 
@@ -27,7 +27,7 @@ Then:
 - `mcp` serves 13 tools over the Model Context Protocol (stdio, or HTTP on localhost with a bearer token), so an AI agent can list jobs, check the queue, preview frames, run analyses and build reports.
 - A desktop app (egui) for the same jobs and queue.
 
-- `handcheck` draws a seeded random sample per class (leaving out sites judged in earlier draws), scores the judged CSVs against a pass mark (22 of 25 by default) and, once every class passes, writes the job's gate file.
+- `handcheck` draws a seeded random sample per class (leaving out sites judged in earlier draws, or every site of a class for a full check), scores the judged CSVs against a pass mark (22 of 25 by default) and, once every class passes, writes the job's gate file. `handcheck apply` then writes the confirmed set: every classified site except those judged wrong.
 - `job run` runs a job's stages in order; it is what the queue starts. A scheduled job keeps its frame frozen and writes each run to a dated wave (`<data>/<job>/waves/<YYYY-MM-DD>/<stage>`), never over an old one; query one wave as `NAME=JOB@YYYY-MM-DD/STAGE`. A run is skipped when the data disk has under 40 GB free (`--min-free-gb`).
 - A job can wait on a human: with `[gate] file = "handcheck.done"` and `before = "<stage>"`, `job run` stops before that stage and exits 3, and the queue shows `WAITING ON A HUMAN` in its log, `queue status` and the MCP job tools, frees the slot for other jobs and retries hourly.
 
@@ -89,6 +89,8 @@ What our hand-written study scripts ran into on a 7.6 GB research machine, and w
 - A study waiting on a person sat silent for four days and left the machine idle. Waiting is now a loud queue state that lets other jobs run.
 - Two Common Crawl readers on one home line slow each other to a crawl: the queue runs one at a time; live crawls may run alongside.
 - Trackers that re-measure a panel need a frozen frame, dated snapshots that are never rewritten and a free-disk floor.
+- Overpass refuses or times out on large areas. The OpenStreetMap frame source splits an area into quarters until each answers, waits and retries on network errors, and lists what it had to skip.
+- The industries study's rules now ship as an example job (`examples/industries/`). Run over the study's own ShoutingToad crawl files, `classify run` gives the same class for every one of 14,978 homepages as the study's Python script, and `handcheck score` gives the same per-class counts on its judged CSVs.
 
 ## Licence
 
