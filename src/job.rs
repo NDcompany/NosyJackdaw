@@ -106,6 +106,9 @@ pub struct Frame {
     pub max_split_depth: Option<u32>,
     /// Optional maximum number of targets to include.
     pub limit: Option<u64>,
+    /// With `source = "file"`: lines are tab-separated, the host is column 1 and the label
+    /// (candidate classes, comma-separated) is this column, counted from 1.
+    pub label_column: Option<usize>,
 }
 
 /// Supported sources for building a job's domain frame.
@@ -325,6 +328,9 @@ impl Job {
                     );
                 }
                 self.reject_osm_fields("file", errors);
+                if self.frame.label_column == Some(0) {
+                    errors.push("frame.label_column counts from 1".to_string());
+                }
             }
             FrameSource::PastResults => {
                 match self.frame.job.as_deref() {
@@ -349,6 +355,12 @@ impl Job {
                     );
                 }
                 self.reject_osm_fields("past_results", errors);
+                if self.frame.label_column.is_some() {
+                    errors.push(
+                        "frame.label_column must be absent when frame.source = \"past_results\""
+                            .to_string(),
+                    );
+                }
             }
             FrameSource::CommonCrawl => {
                 if self
@@ -373,6 +385,12 @@ impl Job {
                     );
                 }
                 self.reject_osm_fields("common_crawl", errors);
+                if self.frame.label_column.is_some() {
+                    errors.push(
+                        "frame.label_column must be absent when frame.source = \"common_crawl\""
+                            .to_string(),
+                    );
+                }
                 if !self.uses_common_crawl {
                     errors.push(
                         "frame.source = \"common_crawl\" requires uses_common_crawl = true"

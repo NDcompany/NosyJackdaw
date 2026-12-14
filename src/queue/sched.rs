@@ -667,6 +667,7 @@ mod tests {
                 endpoints: None,
                 min_interval_secs: None,
                 max_split_depth: None,
+                label_column: None,
                 limit: None,
             },
             schedule: Schedule {

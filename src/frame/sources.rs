@@ -23,8 +23,13 @@ const CC_CHUNK_SIZE: usize = 100_000;
 /// Boxed streaming iterator over frame entries.
 pub type FrameIter = Box<dyn Iterator<Item = Result<FrameEntry, FrameError>>>;
 
-/// Stream normalized, deduplicated hosts from a text file (silently skipping invalid lines).
-pub fn file_source(path: &Path, limit: Option<u64>) -> Result<FrameIter, FrameError> {
+/// Stream normalized, deduplicated hosts from a text file (silently skipping invalid lines). The
+/// host is the first tab-separated column; with `label_column` (from 1) that column is the label.
+pub fn file_source(
+    path: &Path,
+    limit: Option<u64>,
+    label_column: Option<usize>,
+) -> Result<FrameIter, FrameError> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
     Ok(Box::new(FileSourceIter {
@@ -32,6 +37,7 @@ pub fn file_source(path: &Path, limit: Option<u64>) -> Result<FrameIter, FrameEr
         line_buf: String::new(),
         seen: HashSet::new(),
         limit,
+        label_column,
         yielded: 0,
         done: false,
     }))
@@ -42,6 +48,7 @@ struct FileSourceIter {
     line_buf: String,
     seen: HashSet<u64>,
     limit: Option<u64>,
+    label_column: Option<usize>,
     yielded: u64,
     done: bool,
 }
@@ -72,16 +79,26 @@ impl Iterator for FileSourceIter {
                     if trimmed.is_empty() || trimmed.starts_with('#') {
                         continue;
                     }
-                    let Some(host) = normalize_host(trimmed) else {
+                    let Some(host) = trimmed
+                        .split('\t')
+                        .next()
+                        .and_then(|h| normalize_host(h.trim()))
+                    else {
                         continue;
                     };
+                    let label = self
+                        .label_column
+                        .and_then(|c| trimmed.split('\t').nth(c.saturating_sub(1)))
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(str::to_string);
                     let mut hasher = DefaultHasher::new();
                     host.hash(&mut hasher);
                     if !self.seen.insert(hasher.finish()) {
                         continue;
                     }
                     self.yielded += 1;
-                    return Some(Ok(FrameEntry { host, label: None }));
+                    return Some(Ok(FrameEntry { host, label }));
                 }
                 Err(err) => {
                     self.done = true;
@@ -916,7 +933,7 @@ sub.example.com
 ";
         std::fs::write(&path, content).unwrap();
 
-        let all: Vec<FrameEntry> = file_source(&path, None)
+        let all: Vec<FrameEntry> = file_source(&path, None, None)
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
@@ -938,11 +955,25 @@ sub.example.com
             ]
         );
 
-        let limited: Vec<FrameEntry> = file_source(&path, Some(2))
+        let limited: Vec<FrameEntry> = file_source(&path, Some(2), None)
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
         assert_eq!(limited.len(), 2);
+
+        std::fs::write(&path, "a.com\tFR\tspa,dentist\nb.com\tNL\nc.com\tUS\t \n").unwrap();
+        let labels: Vec<(String, Option<String>)> = file_source(&path, None, Some(3))
+            .unwrap()
+            .map(|r| r.map(|e| (e.host, e.label)).unwrap())
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                ("a.com".into(), Some("spa,dentist".into())),
+                ("b.com".into(), None),
+                ("c.com".into(), None),
+            ]
+        );
     }
 
     #[test]
@@ -1307,7 +1338,8 @@ patterns = ["cafe", "bakery"]
         let addr = listener.local_addr().expect("raw mock addr");
         let url_ok = format!("http://{addr}/api/interpreter");
         let _h1 = std::thread::spawn(move || {
-            for idx in 0..3 {
+            // Spare accepts: a reset can make the client connect again before the 200.
+            for idx in 0..10 {
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };

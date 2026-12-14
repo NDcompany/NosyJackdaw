@@ -337,6 +337,10 @@ pub enum ClassifyCommands {
         /// Rules TOML (common_not, parked, [[class]] page / not / need / siblings).
         #[arg(long, value_name = "FILE")]
         rules: PathBuf,
+        /// Read homepages from ShoutingToad crawl files (.shoutingtoad, .ndjson, .ndjson.gz)
+        /// instead of the job's crawl; sites are keyed by registered domain (repeatable).
+        #[arg(long = "from-shoutingtoad", value_name = "FILE")]
+        from_shoutingtoad: Vec<PathBuf>,
     },
 }
 
@@ -360,6 +364,13 @@ pub enum HandcheckCommands {
         /// Earlier check CSVs whose sites are left out (repeatable).
         #[arg(long = "exclude", value_name = "CSV")]
         exclude: Vec<PathBuf>,
+        /// Text files of sites already judged, one URL or host per line, left out (repeatable).
+        #[arg(long = "exclude-list", value_name = "FILE")]
+        exclude_list: Vec<PathBuf>,
+        /// Write every site of this class instead of a sample, for a full hand check of rules
+        /// that never reached the pass mark (repeatable).
+        #[arg(long = "full", value_name = "CLASS")]
+        full: Vec<String>,
         /// CSV to write.
         #[arg(long, value_name = "CSV")]
         out: PathBuf,
@@ -382,6 +393,20 @@ pub enum HandcheckCommands {
         /// Sample size the pass mark refers to.
         #[arg(long, default_value_t = 25)]
         of: usize,
+    },
+    /// Write the confirmed set (`<job>/confirmed`: host, url, class) before the panel is frozen:
+    /// every classified site except those a check judged wrong (the last file judging a site
+    /// decides).
+    Apply {
+        /// Path to the job TOML file.
+        #[arg(value_name = "JOB")]
+        job: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, value_name = "DIR")]
+        data_dir: PathBuf,
+        /// Judged check CSVs (columns class or industry, host or site, correct), oldest first.
+        #[arg(long = "verdict", value_name = "CSV", required = true)]
+        verdicts: Vec<PathBuf>,
     },
 }
 
@@ -577,7 +602,8 @@ pub fn run(cli: Cli) -> ExitCode {
                 job,
                 data_dir,
                 rules,
-            } => classify_run(&job, &data_dir, &rules),
+                from_shoutingtoad,
+            } => classify_run(&job, &data_dir, &rules, &from_shoutingtoad),
         },
         Commands::Handcheck { command } => match command {
             HandcheckCommands::Draw {
@@ -586,8 +612,19 @@ pub fn run(cli: Cli) -> ExitCode {
                 n,
                 seed,
                 exclude,
+                exclude_list,
+                full,
                 out,
-            } => handcheck_draw(&job, &data_dir, n, seed, &exclude, &out),
+            } => handcheck_draw(
+                &job,
+                &data_dir,
+                n,
+                seed,
+                &exclude,
+                &exclude_list,
+                &full,
+                &out,
+            ),
             HandcheckCommands::Score {
                 job,
                 data_dir,
@@ -595,6 +632,11 @@ pub fn run(cli: Cli) -> ExitCode {
                 pass,
                 of,
             } => handcheck_score(&job, &data_dir, &checks, pass, of),
+            HandcheckCommands::Apply {
+                job,
+                data_dir,
+                verdicts,
+            } => handcheck_apply(&job, &data_dir, &verdicts),
         },
         Commands::Crawl { command } => match command {
             CrawlCommands::Run {
@@ -1062,7 +1104,7 @@ fn job_run(job_path: &Path, data_dir: &Path, min_free_gb: f64) -> ExitCode {
     code
 }
 
-fn classify_run(job_path: &Path, data_dir: &Path, rules_path: &Path) -> ExitCode {
+fn classify_run(job_path: &Path, data_dir: &Path, rules_path: &Path, st: &[PathBuf]) -> ExitCode {
     let Ok(job) = load_valid_job(job_path) else {
         return ExitCode::FAILURE;
     };
@@ -1073,13 +1115,20 @@ fn classify_run(job_path: &Path, data_dir: &Path, rules_path: &Path) -> ExitCode
             return ExitCode::FAILURE;
         }
     };
-    let res = crate::classify::run_classify(
-        &rules,
-        &data_dir.join(&job.id).join("frame"),
-        &crate::wave::stage_dir(data_dir, &job, "crawl"),
-        &data_dir.join("html"),
-        &crate::wave::stage_dir(data_dir, &job, "classify"),
-    );
+    let frame = data_dir.join(&job.id).join("frame");
+    let out = crate::wave::stage_dir(data_dir, &job, "classify");
+    let res = if st.is_empty() {
+        crate::classify::run_classify(
+            &rules,
+            &frame,
+            &crate::wave::stage_dir(data_dir, &job, "crawl"),
+            &data_dir.join("html"),
+            &out,
+        )
+    } else {
+        let files: Vec<&Path> = st.iter().map(PathBuf::as_path).collect();
+        crate::classify::run_classify_st(&rules, &frame, &files, &out)
+    };
     match res {
         Ok(summary) => {
             println!("rows={} parts={}", summary.rows, summary.parts);
@@ -1092,30 +1141,62 @@ fn classify_run(job_path: &Path, data_dir: &Path, rules_path: &Path) -> ExitCode
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handcheck_draw(
     job_path: &Path,
     data_dir: &Path,
     n: usize,
     seed: u64,
     exclude: &[PathBuf],
+    exclude_list: &[PathBuf],
+    full: &[String],
     out: &Path,
 ) -> ExitCode {
     let Ok(job) = load_valid_job(job_path) else {
         return ExitCode::FAILURE;
     };
     let files: Vec<&Path> = exclude.iter().map(PathBuf::as_path).collect();
-    let res = crate::handcheck::judged_hosts(&files).and_then(|judged| {
+    let lists: Vec<&Path> = exclude_list.iter().map(PathBuf::as_path).collect();
+    let full = full.iter().cloned().collect();
+    let res = crate::handcheck::judged_hosts(&files).and_then(|mut judged| {
+        judged.extend(crate::handcheck::listed_sites(&lists)?);
         crate::handcheck::draw(
             &crate::wave::stage_dir(data_dir, &job, "classify"),
             n,
             seed,
             &judged,
+            &full,
             out,
         )
     });
     match res {
         Ok(rows) => {
             println!("drew {rows} rows (seed {seed}) into {}", out.display());
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn handcheck_apply(job_path: &Path, data_dir: &Path, verdicts: &[PathBuf]) -> ExitCode {
+    let Ok(job) = load_valid_job(job_path) else {
+        return ExitCode::FAILURE;
+    };
+    let files: Vec<&Path> = verdicts.iter().map(PathBuf::as_path).collect();
+    let out = crate::wave::stage_dir(data_dir, &job, "confirmed");
+    match crate::handcheck::apply(
+        &crate::wave::stage_dir(data_dir, &job, "classify"),
+        &files,
+        &out,
+    ) {
+        Ok((kept, dropped)) => {
+            println!(
+                "confirmed={kept} dropped_as_wrong={dropped} into {}",
+                out.display()
+            );
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -1160,6 +1241,23 @@ fn handcheck_score(
         );
     }
     print!("{summary}");
+    // Classes judged in the files but with no confirmed site in this classify run: shown, not
+    // gating (a rule since removed, or checks drawn from a larger run).
+    let known: Vec<&String> = scores.iter().map(|s| &s.class).collect();
+    let extra = crate::handcheck::check_classes(&files)
+        .map(|c| {
+            c.into_iter()
+                .filter(|c| !known.contains(&c))
+                .collect::<Vec<_>>()
+        })
+        .and_then(|c| crate::handcheck::score(&c, &files, pass, of));
+    for s in extra.unwrap_or_default() {
+        let verdict = if s.passed() { "pass" } else { "FAIL" };
+        println!(
+            "{}\t{}/{} judged\t{} correct (need {})\t{verdict} (not in this classify run, not gating)",
+            s.class, s.judged, s.drawn, s.correct, s.needed
+        );
+    }
     let open = scores.iter().filter(|s| !s.passed()).count();
     if open > 0 {
         println!("{open} of {} classes not passed yet", scores.len());

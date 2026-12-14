@@ -22,6 +22,8 @@ pub enum StudyStage {
     Crawl,
     /// Classified homepages (`classify run`).
     Classify,
+    /// Classified sites left after hand checks (`handcheck apply`).
+    Confirmed,
 }
 
 impl StudyStage {
@@ -33,10 +35,11 @@ impl StudyStage {
             StudyStage::Tls => "tls",
             StudyStage::Crawl => "crawl",
             StudyStage::Classify => "classify",
+            StudyStage::Confirmed => "confirmed",
         }
     }
 
-    /// Parse a stage name string (`frame`, `dns`, `tls`, or `crawl`).
+    /// Parse a stage name string (`frame`, `dns`, `tls`, `crawl`, `classify` or `confirmed`).
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "frame" => Some(StudyStage::Frame),
@@ -44,6 +47,7 @@ impl StudyStage {
             "tls" => Some(StudyStage::Tls),
             "crawl" => Some(StudyStage::Crawl),
             "classify" => Some(StudyStage::Classify),
+            "confirmed" => Some(StudyStage::Confirmed),
             _ => None,
         }
     }
@@ -57,7 +61,7 @@ pub struct StudyDataset {
     pub name: String,
     /// Job ID whose dataset directory is loaded.
     pub job: String,
-    /// Pipeline stage subdirectory (`frame`, `dns`, `tls`, `crawl` or `classify`).
+    /// Pipeline stage subdirectory (`frame`, `dns`, `tls`, `crawl`, `classify` or `confirmed`).
     pub stage: StudyStage,
     /// Wave (YYYY-MM-DD) of a scheduled job; absent for a manual job's single run.
     #[serde(default)]

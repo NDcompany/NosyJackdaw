@@ -9,6 +9,8 @@
 //! notaries before lawyers). Learned on the 2026-12 industries study: titles of parked or
 //! for-sale pages still look like a business, only their text says so.
 
+pub mod st_pages;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
@@ -217,6 +219,63 @@ pub fn classify_schema() -> Schema {
     }
 }
 
+/// Frame labels (candidate classes, comma-separated) by `key(host)`.
+// ponytail: the host -> label map is the one thing held in memory (about 100 bytes a host);
+// stream a sorted join if a frame ever passes ~20 million labelled hosts.
+fn load_labels(
+    frame_dir: &Path,
+    key: fn(&str) -> String,
+) -> Result<HashMap<String, String>, StoreError> {
+    let mut labels = HashMap::new();
+    for row in Dataset::open(frame_dir)?.rows()? {
+        if let [Value::Str(h), Value::Str(l), ..] = &row?[..] {
+            labels.insert(key(h), l.clone());
+        }
+    }
+    Ok(labels)
+}
+
+fn cands_of<'a>(labels: &'a HashMap<String, String>, key: &str) -> Vec<&'a str> {
+    labels
+        .get(key)
+        .map(|l| {
+            l.split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Classify the homepages in ShoutingToad crawl files (`.shoutingtoad`, `.ndjson`, `.ndjson.gz`)
+/// into `out_dir`, rewritten each run. Sites are keyed by registered domain, in the frame and in
+/// the output's `host` column, as in the 2026-12 study. Each file is read whole, one at a time.
+pub fn run_classify_st(
+    rules: &Rules,
+    frame_dir: &Path,
+    files: &[&Path],
+    out_dir: &Path,
+) -> Result<DatasetSummary, StoreError> {
+    let labels = load_labels(frame_dir, st_pages::site_key)?;
+    if out_dir.exists() {
+        fs::remove_dir_all(out_dir)?;
+    }
+    let mut w = DatasetWriter::create(out_dir, classify_schema(), WriterOptions::default())?;
+    for f in files {
+        for p in st_pages::homepages(f).map_err(|e| StoreError::Io(std::io::Error::other(e)))? {
+            let class = rules.classify(&p.ident, &cands_of(&labels, &p.key), &p.text);
+            w.append(vec![
+                Value::Str(p.key),
+                Value::Str(p.url),
+                class.map_or(Value::Null, Value::Str),
+                Value::Str(p.ident),
+                Value::Str(head(&p.text, 300).to_string()),
+            ])?;
+        }
+    }
+    w.finish()
+}
+
 /// Classify every stored homepage of `crawl_dir` into `out_dir` (rewritten each run: it is
 /// derived data). Candidates come from the frame's labels (`frame_dir`); unlabelled hosts try
 /// every class. Rows are streamed, never held in memory.
@@ -227,14 +286,7 @@ pub fn run_classify(
     html_root: &Path,
     out_dir: &Path,
 ) -> Result<DatasetSummary, StoreError> {
-    // ponytail: the host -> label map is the one thing held in memory (about 100 bytes a host);
-    // stream a sorted join if a frame ever passes ~20 million labelled hosts.
-    let mut labels = HashMap::new();
-    for row in Dataset::open(frame_dir)?.rows()? {
-        if let [Value::Str(h), Value::Str(l), ..] = &row?[..] {
-            labels.insert(h.clone(), l.clone());
-        }
-    }
+    let labels = load_labels(frame_dir, str::to_string)?;
     if out_dir.exists() {
         fs::remove_dir_all(out_dir)?;
     }
@@ -251,7 +303,7 @@ pub fn run_classify(
             continue;
         }
         let page = extract(&String::from_utf8_lossy(&html.get(hash)?));
-        let cands: Vec<&str> = labels.get(host).map(String::as_str).into_iter().collect();
+        let cands = cands_of(&labels, host);
         let class = rules.classify(&page.ident, &cands, &page.text);
         w.append(vec![
             Value::Str(host.clone()),
@@ -325,6 +377,108 @@ need = "menu|breakfast|espresso|opening hours"
             Some("cafe")
         );
         assert!(Rules::from_toml("[[class]]\nid='a'\npage='x'\nsiblings=['b']").is_err());
+    }
+
+    /// The study's own rules (examples/industries/rules.toml, generated from its Python) pass the
+    /// Python script's self-test.
+    #[test]
+    fn industries_rules_match_the_python_self_test() {
+        let r = Rules::from_toml(include_str!("../../examples/industries/rules.toml")).unwrap();
+        assert_eq!(r.order.len(), 116);
+        let cases: &[(&str, &[&str], &str, Option<&str>)] = &[
+            (
+                "Smith Family Dentistry | Your dentist in Austin",
+                &["dentist"],
+                "",
+                Some("dentist"),
+            ),
+            (
+                "Tandartspraktijk De Molen | Tandarts in Utrecht",
+                &["dentist"],
+                "",
+                Some("dentist"),
+            ),
+            ("Dental Supplies Wholesale", &["dentist"], "", None),
+            (
+                "Joe the Plumber | No job too small, plumber near me",
+                &["plumber"],
+                "",
+                Some("plumber"),
+            ),
+            ("Cafeteria software for schools", &["cafe"], "", None),
+            ("Start your journey | Coaching", &["artist"], "", None),
+            (
+                "Jane Doe | Contemporary artist, original paintings",
+                &["painter", "artist"],
+                "",
+                Some("artist"),
+            ),
+            (
+                "Elektro Müller GmbH | Elektroinstallation Köln",
+                &["electrician"],
+                "",
+                Some("electrician"),
+            ),
+            (
+                "Cool Air HVAC | Heating and cooling",
+                &["hvac"],
+                "This domain may be for sale. Buy it here",
+                None,
+            ),
+            (
+                "Smith Mechanical | HVAC and plumbing contractor",
+                &["car_repair"],
+                "",
+                None,
+            ),
+            (
+                "Joe's Auto Repair | Car mechanic in Austin",
+                &["car_repair"],
+                "brakes, tyres, MOT",
+                Some("car_repair"),
+            ),
+            ("Lee & Co CPA | Insurance broker", &["accountant"], "", None),
+            (
+                "Lee & Co CPAs | Tax preparation and bookkeeping",
+                &["accountant"],
+                "",
+                Some("accountant"),
+            ),
+            ("Grand Ballroom Dance School", &["wedding_venue"], "", None),
+            (
+                "Gelateria Da Marco | Gelato artigianale",
+                &["icecream"],
+                "",
+                Some("icecream"),
+            ),
+            (
+                "Notariskantoor Jansen | Uw notaris in Utrecht",
+                &["lawyer"],
+                "",
+                Some("notary"),
+            ),
+            (
+                "Notariat Mariazell | Ihr Notar in Mariazell",
+                &["lawyer"],
+                "",
+                Some("notary"),
+            ),
+            (
+                "Tan & Chan | Lawyer Malaysia - Attorney & Notary Public",
+                &["lawyer"],
+                "",
+                Some("lawyer"),
+            ),
+            (
+                "Notaría 7 | Escrituras y poderes notariales",
+                &["lawyer"],
+                "",
+                Some("notary"),
+            ),
+        ];
+        for (ident, cands, text, want) in cases {
+            assert_eq!(r.classify(ident, cands, text).as_deref(), *want, "{ident}");
+        }
     }
 
     #[test]

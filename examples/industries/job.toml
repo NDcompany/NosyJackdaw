@@ -1,0 +1,36 @@
+# The 2026-12 industries study as a NosyJackdaw job: which kinds of small business run which
+# website features, by market. The frame is markets.tsv (site, market, candidate classes); the
+# homepages were crawled by ShoutingToad in list mode, so classification reads its crawl files:
+#
+#   nosyjackdaw frame build examples/industries/job.toml --data-dir data
+#   nosyjackdaw classify run examples/industries/job.toml --data-dir data \
+#       --rules examples/industries/rules.toml --from-shoutingtoad ip000.shoutingtoad ip001.shoutingtoad
+#   nosyjackdaw handcheck draw examples/industries/job.toml --data-dir data --seed 2026 --out check-1.csv
+#   nosyjackdaw handcheck score examples/industries/job.toml --data-dir data --check check-1.csv
+#   nosyjackdaw handcheck apply examples/industries/job.toml --data-dir data --verdict check-1.csv
+#
+# rules.toml is generated from the study's Python rules by make_rules.py.
+id = "industries-2026-12"
+owner = "N&D Co."
+question = "Which website features do small businesses of each kind have, by market?"
+resource_class = "heavy"
+uses_common_crawl = false
+retention_days = 730
+stages = ["frame", "homepage", "analyze"]
+checks = ["homepage"]
+
+[frame]
+source = "file"
+path = "markets.tsv"
+label_column = 3
+
+[schedule]
+every = "manual"
+
+[gate]
+file = "industries-2026-12/handcheck-passed.txt"
+before = "analyze"
+
+[output]
+dir = "results/industries-2026-12"
+formats = ["parquet", "csv"]

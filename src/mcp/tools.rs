@@ -224,7 +224,7 @@ pub fn tool_definitions() -> Vec<JsonValue> {
                             "stage": {
                                 "type": "string",
                                 "description": "Dataset stage name: frame, dns, tls, crawl or classify.",
-                                "enum": ["frame", "dns", "tls", "crawl", "classify"]
+                                "enum": ["frame", "dns", "tls", "crawl", "classify", "confirmed"]
                             },
                             "wave": {
                                 "type": "string",
@@ -299,7 +299,7 @@ pub fn tool_definitions() -> Vec<JsonValue> {
                 "stage": {
                     "type": "string",
                     "description": "Dataset stage name: frame, dns, tls, crawl or classify.",
-                    "enum": ["frame", "dns", "tls", "crawl", "classify"]
+                    "enum": ["frame", "dns", "tls", "crawl", "classify", "confirmed"]
                 },
                 "n": {
                     "type": "integer",

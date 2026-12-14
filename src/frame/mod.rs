@@ -187,7 +187,7 @@ pub fn build_frame_source(
                 .path
                 .as_deref()
                 .ok_or_else(|| FrameError::Input("missing frame.path".to_string()))?;
-            let iter = file_source(Path::new(path), job.frame.limit)?;
+            let iter = file_source(Path::new(path), job.frame.limit, job.frame.label_column)?;
             Ok((iter, "file"))
         }
         FrameSource::PastResults => {
