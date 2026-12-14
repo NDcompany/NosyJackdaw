@@ -226,6 +226,11 @@ impl DatasetWriter {
     pub fn finish(mut self) -> Result<DatasetSummary, StoreError> {
         self.sync_closed()?;
 
+        if self.total_parts == 0 {
+            self.open_next_part()?;
+            self.close_active_part()?;
+        }
+
         if self.total_parts > 0 {
             let parts = list_parts(&self.dir)?;
             if parts.len() != self.total_parts as usize {

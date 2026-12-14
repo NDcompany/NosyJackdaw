@@ -1003,4 +1003,31 @@ mod tests {
         drop(a3);
         assert!(custom_dir.is_dir());
     }
+
+    #[test]
+    fn empty_dataset_queries_zero_rows() {
+        use crate::store::dataset::DatasetSummary;
+
+        let dir = tempdir().unwrap();
+        let ds_dir = dir.path().join("empty");
+        let schema = Schema {
+            columns: vec![Column {
+                name: "host".to_string(),
+                ty: ColType::Str,
+                nullable: false,
+            }],
+        };
+        let writer = DatasetWriter::create(&ds_dir, schema, WriterOptions::default()).unwrap();
+        let summary = writer.finish().unwrap();
+        assert_eq!(summary, DatasetSummary { rows: 0, parts: 1 });
+
+        let analyzer = Analyzer::open(AnalyzeOptions::default()).unwrap();
+        analyzer.register("empty", &ds_dir).unwrap();
+        analyzer.lock_down().unwrap();
+
+        let table = analyzer
+            .query("SELECT count(*) AS n FROM empty", 10)
+            .unwrap();
+        assert_eq!(table.rows, vec![vec!["0".to_string()]]);
+    }
 }

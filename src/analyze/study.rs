@@ -20,6 +20,8 @@ pub enum StudyStage {
     Tls,
     /// Web crawl stage.
     Crawl,
+    /// Historical archive stage.
+    History,
     /// Classified homepages (`classify run`).
     Classify,
     /// Classified sites left after hand checks (`handcheck apply`).
@@ -34,18 +36,20 @@ impl StudyStage {
             StudyStage::Dns => "dns",
             StudyStage::Tls => "tls",
             StudyStage::Crawl => "crawl",
+            StudyStage::History => "history",
             StudyStage::Classify => "classify",
             StudyStage::Confirmed => "confirmed",
         }
     }
 
-    /// Parse a stage name string (`frame`, `dns`, `tls`, `crawl`, `classify` or `confirmed`).
+    /// Parse a stage name string (`frame`, `dns`, `tls`, `crawl`, `history`, `classify` or `confirmed`).
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "frame" => Some(StudyStage::Frame),
             "dns" => Some(StudyStage::Dns),
             "tls" => Some(StudyStage::Tls),
             "crawl" => Some(StudyStage::Crawl),
+            "history" => Some(StudyStage::History),
             "classify" => Some(StudyStage::Classify),
             "confirmed" => Some(StudyStage::Confirmed),
             _ => None,
@@ -61,7 +65,7 @@ pub struct StudyDataset {
     pub name: String,
     /// Job ID whose dataset directory is loaded.
     pub job: String,
-    /// Pipeline stage subdirectory (`frame`, `dns`, `tls`, `crawl`, `classify` or `confirmed`).
+    /// Pipeline stage subdirectory (`frame`, `dns`, `tls`, `crawl`, `history`, `classify` or `confirmed`).
     pub stage: StudyStage,
     /// Wave (YYYY-MM-DD) of a scheduled job; absent for a manual job's single run.
     #[serde(default)]
@@ -234,8 +238,12 @@ pub fn run_study(
 
     let analyzer = Analyzer::open(opts)?;
     for ds in &study.dataset {
-        let ds_dir =
-            crate::wave::stage_dir_for(data_dir, &ds.job, ds.wave.as_deref(), ds.stage.as_str());
+        let ds_dir = crate::wave::resolve_stage_dir(
+            data_dir,
+            &ds.job,
+            ds.wave.as_deref(),
+            ds.stage.as_str(),
+        );
         analyzer.register(&ds.name, &ds_dir)?;
     }
     analyzer.lock_down()?;

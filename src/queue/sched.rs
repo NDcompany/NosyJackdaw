@@ -463,6 +463,15 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
             return true;
         }
 
+        if let Some(state) = self.state.get(&job.id) {
+            if state.waiting.is_some() {
+                return match state.last_started {
+                    Some(last_started) => now.saturating_sub(last_started) >= WAITING_RETRY_SECS,
+                    None => true,
+                };
+            }
+        }
+
         let interval_days = match job.schedule.every {
             ScheduleEvery::Manual => return false,
             ScheduleEvery::Daily => 1,
@@ -474,9 +483,6 @@ impl<T: Thermal, R: Runner> Scheduler<T, R> {
         let Some(last_started) = self.state.get(&job.id).and_then(|s| s.last_started) else {
             return true;
         };
-        if self.state.get(&job.id).is_some_and(|s| s.waiting.is_some()) {
-            return now.saturating_sub(last_started) >= WAITING_RETRY_SECS;
-        }
 
         now.saturating_sub(last_started) >= interval_days * SECS_PER_DAY
     }
@@ -1453,5 +1459,67 @@ mod tests {
         assert!(ev2
             .iter()
             .any(|e| matches!(e, Event::Started(id) if id == "heavy-a")));
+    }
+
+    #[test]
+    fn waiting_manual_job_is_retried_after_delay() {
+        let jobs = vec![
+            make_job(
+                "manual-waiting",
+                ResourceClass::Light,
+                false,
+                ScheduleEvery::Manual,
+                None,
+            ),
+            make_job(
+                "manual-idle",
+                ResourceClass::Light,
+                false,
+                ScheduleEvery::Manual,
+                None,
+            ),
+        ];
+        let mut sched = Scheduler::new(
+            FakeThermal::new(None),
+            FakeRunner::default(),
+            Limits::default(),
+            jobs,
+        )
+        .unwrap();
+
+        sched.state.insert(
+            "manual-waiting".to_string(),
+            JobState {
+                last_started: Some(1_000),
+                last_finished: Some(1_010),
+                last_ok: Some(false),
+                waiting: Some("gate missing".to_string()),
+            },
+        );
+        sched.state.insert(
+            "manual-idle".to_string(),
+            JobState {
+                last_started: Some(1_000),
+                last_finished: Some(1_010),
+                last_ok: Some(true),
+                waiting: None,
+            },
+        );
+
+        let now = 1_000 + WAITING_RETRY_SECS + 60;
+        let waiting_job = &sched
+            .jobs
+            .iter()
+            .find(|(_, j)| j.id == "manual-waiting")
+            .unwrap()
+            .1;
+        let idle_job = &sched
+            .jobs
+            .iter()
+            .find(|(_, j)| j.id == "manual-idle")
+            .unwrap()
+            .1;
+        assert!(sched.is_due(waiting_job, now));
+        assert!(!sched.is_due(idle_job, now));
     }
 }

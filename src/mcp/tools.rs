@@ -223,8 +223,8 @@ pub fn tool_definitions() -> Vec<JsonValue> {
                             },
                             "stage": {
                                 "type": "string",
-                                "description": "Dataset stage name: frame, dns, tls, crawl or classify.",
-                                "enum": ["frame", "dns", "tls", "crawl", "classify", "confirmed"]
+                                "description": "Dataset stage name: frame, dns, tls, crawl, history, classify or confirmed.",
+                                "enum": ["frame", "dns", "tls", "crawl", "history", "classify", "confirmed"]
                             },
                             "wave": {
                                 "type": "string",
@@ -298,8 +298,8 @@ pub fn tool_definitions() -> Vec<JsonValue> {
                 },
                 "stage": {
                     "type": "string",
-                    "description": "Dataset stage name: frame, dns, tls, crawl or classify.",
-                    "enum": ["frame", "dns", "tls", "crawl", "classify", "confirmed"]
+                    "description": "Dataset stage name: frame, dns, tls, crawl, history, classify or confirmed.",
+                    "enum": ["frame", "dns", "tls", "crawl", "history", "classify", "confirmed"]
                 },
                 "n": {
                     "type": "integer",
@@ -673,15 +673,19 @@ fn tool_sql_query(ctx: &McpContext, args: SqlQueryArgs) -> Result<JsonValue, Str
         validate_kebab(&ds.job, "dataset job")?;
         let Some(stage) = StudyStage::parse(&ds.stage) else {
             return Err(format!(
-                "invalid stage '{}': expected frame, dns, tls, crawl or classify",
+                "invalid stage '{}': expected frame, dns, tls, crawl, history, classify or confirmed",
                 ds.stage
             ));
         };
         if ds.wave.as_deref().is_some_and(|w| !crate::wave::is_wave(w)) {
             return Err("wave must be YYYY-MM-DD".to_string());
         }
-        let ds_dir =
-            crate::wave::stage_dir_for(&ctx.data_dir, &ds.job, ds.wave.as_deref(), stage.as_str());
+        let ds_dir = crate::wave::resolve_stage_dir(
+            &ctx.data_dir,
+            &ds.job,
+            ds.wave.as_deref(),
+            stage.as_str(),
+        );
         resolved_datasets.push((ds.name.as_str(), ds_dir));
     }
 
@@ -844,7 +848,7 @@ fn tool_sample(ctx: &McpContext, args: SampleArgs) -> Result<JsonValue, String> 
     validate_kebab(&args.job, "job")?;
     let Some(stage) = StudyStage::parse(&args.stage) else {
         return Err(format!(
-            "invalid stage '{}': expected frame, dns, tls, crawl or classify",
+            "invalid stage '{}': expected frame, dns, tls, crawl, history, classify or confirmed",
             args.stage
         ));
     };

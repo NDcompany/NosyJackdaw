@@ -151,7 +151,7 @@ impl Runner for ProcessRunner {
             let secs = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs());
-            writeln!(file, "--- started {secs} ---")?;
+            writeln!(file, "--- started {} ---", crate::wave::utc_datetime(secs))?;
             let stdout_file = file.try_clone()?;
             cmd.stdout(Stdio::from(stdout_file))
                 .stderr(Stdio::from(file));

@@ -26,6 +26,16 @@ pub fn utc_date(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// UTC date and time of a Unix timestamp, as `YYYY-MM-DD HH:MM:SS UTC`.
+pub fn utc_datetime(secs: u64) -> String {
+    let date = utc_date(secs);
+    let day_secs = secs % 86_400;
+    let h = day_secs / 3_600;
+    let m = (day_secs % 3_600) / 60;
+    let s = day_secs % 60;
+    format!("{date} {h:02}:{m:02}:{s:02} UTC")
+}
+
 /// The wave this run writes to: `None` for a manual job, else `NOSYJACKDAW_WAVE` or today (UTC).
 pub fn current_wave(job: &Job) -> Option<String> {
     if job.schedule.every == ScheduleEvery::Manual {
@@ -52,6 +62,42 @@ pub fn stage_dir_for(data_dir: &Path, job_id: &str, wave: Option<&str>, stage: &
     match wave {
         Some(w) => data_dir.join(job_id).join("waves").join(w).join(stage),
         None => data_dir.join(job_id).join(stage),
+    }
+}
+
+/// Resolve a dataset directory for reading: if `wave` is unset, `stage` is not `frame`, and
+/// `<data>/<job>/<stage>` is missing, pick the newest complete wave under `<data>/<job>/waves/`.
+pub fn resolve_stage_dir(
+    data_dir: &Path,
+    job_id: &str,
+    wave: Option<&str>,
+    stage: &str,
+) -> PathBuf {
+    let direct = stage_dir_for(data_dir, job_id, wave, stage);
+    if wave.is_some() || stage == "frame" || direct.exists() {
+        return direct;
+    }
+
+    let waves_dir = data_dir.join(job_id).join("waves");
+    let Ok(entries) = std::fs::read_dir(&waves_dir) else {
+        return direct;
+    };
+
+    let newest = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if is_wave(&name) && entry.path().join(stage).join("DONE").is_file() {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .max();
+
+    match newest {
+        Some(w) => waves_dir.join(w).join(stage),
+        None => direct,
     }
 }
 
@@ -95,6 +141,32 @@ mod tests {
         assert_eq!(utc_date(951_782_400), "2000-02-29");
         assert_eq!(utc_date(1_798_761_600), "2027-01-01");
         assert_eq!(utc_date(1_798_761_599), "2026-12-31");
+        assert_eq!(utc_datetime(1_797_264_375), "2026-12-14 16:06:15 UTC");
+        assert_eq!(utc_datetime(0), "1970-01-01 00:00:00 UTC");
+    }
+
+    #[test]
+    fn resolve_stage_dir_picks_newest_complete_wave() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let w1 = stage_dir_for(data, "j", Some("2026-12-01"), "dns");
+        let w2 = stage_dir_for(data, "j", Some("2026-12-08"), "dns");
+        std::fs::create_dir_all(&w1).unwrap();
+        std::fs::create_dir_all(&w2).unwrap();
+        std::fs::write(w1.join("DONE"), "{}").unwrap();
+        std::fs::write(w2.join("DONE"), "{}").unwrap();
+
+        assert_eq!(resolve_stage_dir(data, "j", None, "dns"), w2);
+
+        // Incomplete newer wave falls back to older complete wave.
+        std::fs::remove_file(w2.join("DONE")).unwrap();
+        assert_eq!(resolve_stage_dir(data, "j", None, "dns"), w1);
+
+        // Frame always resolves to <data>/<job>/frame.
+        assert_eq!(
+            resolve_stage_dir(data, "j", None, "frame"),
+            data.join("j").join("frame")
+        );
     }
 
     #[test]

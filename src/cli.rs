@@ -33,6 +33,8 @@ use crate::report::build_report;
 use crate::report::spec::ReportSpec;
 use crate::tls::{run_tls, RustlsBackend, TlsRunOptions};
 
+const DEFAULT_DNS_CONCURRENCY: usize = 32;
+
 /// NosyJackdaw research engine CLI.
 #[derive(Debug, Parser)]
 #[command(
@@ -179,6 +181,9 @@ pub enum QueueCommands {
         /// Directory for queue state and request files.
         #[arg(long, value_name = "DIR")]
         state_dir: PathBuf,
+        /// Base directory where job datasets are stored.
+        #[arg(long, default_value = "data", value_name = "DIR")]
+        data_dir: PathBuf,
         /// Poll interval in seconds.
         #[arg(long, default_value_t = 30, value_name = "SECS")]
         interval: u64,
@@ -218,6 +223,9 @@ pub enum QueueCommands {
         /// Directory for queue state and request files.
         #[arg(long, value_name = "DIR")]
         state_dir: String,
+        /// Base directory where job datasets are stored.
+        #[arg(long, default_value = "data", value_name = "DIR")]
+        data_dir: String,
         /// Output directory for unit files.
         #[arg(long, value_name = "DIR")]
         out_dir: PathBuf,
@@ -337,7 +345,7 @@ pub enum DnsCommands {
         #[arg(long, value_name = "DIR")]
         data_dir: PathBuf,
         /// Maximum number of concurrent in-flight DNS queries (default 32: local resolvers fail above this).
-        #[arg(long, default_value_t = 32, value_name = "N")]
+        #[arg(long, default_value_t = DEFAULT_DNS_CONCURRENCY, value_name = "N")]
         concurrency: usize,
         /// Maximum number of DNS queries per second.
         #[arg(long, default_value_t = 100, value_name = "N")]
@@ -592,10 +600,11 @@ pub fn run(cli: Cli) -> ExitCode {
             QueueCommands::Run {
                 jobs_dir,
                 state_dir,
+                data_dir,
                 interval,
                 once,
                 heavy_lock,
-            } => queue_run(&jobs_dir, &state_dir, interval, once, heavy_lock),
+            } => queue_run(&jobs_dir, &state_dir, &data_dir, interval, once, heavy_lock),
             QueueCommands::Request {
                 id,
                 jobs_dir: _,
@@ -606,8 +615,9 @@ pub fn run(cli: Cli) -> ExitCode {
                 exe,
                 jobs_dir,
                 state_dir,
+                data_dir,
                 out_dir,
-            } => queue_units(&exe, &jobs_dir, &state_dir, &out_dir),
+            } => queue_units(&exe, &jobs_dir, &state_dir, &data_dir, &out_dir),
             QueueCommands::Pause { id, state_dir } => queue_control("pause", &id, &state_dir),
             QueueCommands::Resume { id, state_dir } => queue_control("resume", &id, &state_dir),
             QueueCommands::Stop { id, state_dir } => queue_control("stop", &id, &state_dir),
@@ -905,6 +915,7 @@ where
 fn queue_run(
     jobs_dir: &Path,
     state_dir: &Path,
+    data_dir: &Path,
     interval: u64,
     once: bool,
     heavy_lock: Option<PathBuf>,
@@ -927,8 +938,16 @@ fn queue_run(
         }
     };
 
-    let runner = ProcessRunner::new(exe, vec!["job".to_string(), "run".to_string()])
-        .with_log_dir(state_dir.join("logs"));
+    let runner = ProcessRunner::new(
+        exe,
+        vec![
+            "job".to_string(),
+            "run".to_string(),
+            "--data-dir".to_string(),
+            data_dir.to_string_lossy().into_owned(),
+        ],
+    )
+    .with_log_dir(state_dir.join("logs"));
     let mut scheduler =
         match Scheduler::new(SysfsThermal::default(), runner, Limits::default(), jobs) {
             Ok(s) => s.with_heavy_lock(heavy_lock),
@@ -1061,15 +1080,29 @@ fn queue_status(state_dir: &Path) -> ExitCode {
         if let Some(why) = &st.waiting {
             println!("WAITING ON A HUMAN: {id} ({why})");
         }
-        println!(
-            "{id}: last_started={:?} last_finished={:?} last_ok={:?}",
-            st.last_started, st.last_finished, st.last_ok
-        );
+        let started = st
+            .last_started
+            .map_or_else(|| "never".to_string(), crate::wave::utc_datetime);
+        let finished = st
+            .last_finished
+            .map_or_else(|| "never".to_string(), crate::wave::utc_datetime);
+        let outcome = match st.last_ok {
+            Some(true) => ", ok",
+            Some(false) => ", failed",
+            None => "",
+        };
+        println!("{id}: last started {started}, finished {finished}{outcome}");
     }
     ExitCode::SUCCESS
 }
 
-fn queue_units(exe: &str, jobs_dir: &str, state_dir: &str, out_dir: &Path) -> ExitCode {
+fn queue_units(
+    exe: &str,
+    jobs_dir: &str,
+    state_dir: &str,
+    data_dir: &str,
+    out_dir: &Path,
+) -> ExitCode {
     if let Err(err) = fs::create_dir_all(out_dir) {
         eprintln!("error: failed to create {}: {err}", out_dir.display());
         return ExitCode::FAILURE;
@@ -1077,11 +1110,14 @@ fn queue_units(exe: &str, jobs_dir: &str, state_dir: &str, out_dir: &Path) -> Ex
     let queue_path = out_dir.join("nosyjackdaw-queue.service");
     let job_path = out_dir.join("nosyjackdaw-job@.service");
 
-    if let Err(err) = fs::write(&queue_path, queue_service(exe, jobs_dir, state_dir)) {
+    if let Err(err) = fs::write(
+        &queue_path,
+        queue_service(exe, jobs_dir, state_dir, data_dir),
+    ) {
         eprintln!("error: failed to write {}: {err}", queue_path.display());
         return ExitCode::FAILURE;
     }
-    if let Err(err) = fs::write(&job_path, job_service(exe)) {
+    if let Err(err) = fs::write(&job_path, job_service(exe, jobs_dir, data_dir)) {
         eprintln!("error: failed to write {}: {err}", job_path.display());
         return ExitCode::FAILURE;
     }
@@ -1196,7 +1232,7 @@ fn job_run(job_path: &Path, data_dir: &Path, min_free_gb: f64) -> ExitCode {
         }
         code = match stage {
             Stage::Frame => ExitCode::SUCCESS,
-            Stage::Dns => dns_run(job_path, data_dir, 50, 100, &[]),
+            Stage::Dns => dns_run(job_path, data_dir, DEFAULT_DNS_CONCURRENCY, 100, &[]),
             Stage::Tls => tls_run(job_path, data_dir, 20, 20, 443),
             Stage::Homepage | Stage::KeyPages if !crawled => {
                 crawled = true;
@@ -1793,7 +1829,7 @@ fn parse_dataset_spec(spec: &str) -> Result<DatasetSpec<'_>, String> {
     }
     let Some(stage) = StudyStage::parse(stage_str) else {
         return Err(format!(
-            "invalid stage '{stage_str}' in --dataset '{spec}': expected frame, dns, tls, crawl or classify"
+            "invalid stage '{stage_str}' in --dataset '{spec}': expected frame, dns, tls, crawl, history, classify or confirmed"
         ));
     };
     Ok((name, job, wave, stage))
@@ -1824,7 +1860,7 @@ fn analyze_query(data_dir: &Path, datasets: &[String], sql: &str, max_rows: usiz
     };
 
     for (name, job, wave, stage) in parsed {
-        let ds_dir = crate::wave::stage_dir_for(data_dir, job, wave, stage.as_str());
+        let ds_dir = crate::wave::resolve_stage_dir(data_dir, job, wave, stage.as_str());
         if let Err(err) = analyzer.register(name, &ds_dir) {
             eprintln!("error: {err}");
             return ExitCode::FAILURE;
@@ -1877,5 +1913,51 @@ fn report_build(report_path: &Path, analysis_dir: &Path, out_dir: &Path) -> Exit
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_defaults_and_history_dataset_spec() {
+        let q = Cli::try_parse_from([
+            "nosyjackdaw",
+            "queue",
+            "run",
+            "--jobs-dir",
+            "jobs",
+            "--state-dir",
+            "state",
+        ])
+        .unwrap();
+        match q.command {
+            Commands::Queue {
+                command: QueueCommands::Run { data_dir, .. },
+            } => assert_eq!(data_dir, PathBuf::from("data")),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let d = Cli::try_parse_from([
+            "nosyjackdaw",
+            "dns",
+            "run",
+            "job.toml",
+            "--data-dir",
+            "data",
+        ])
+        .unwrap();
+        match d.command {
+            Commands::Dns {
+                command: DnsCommands::Run { concurrency, .. },
+            } => assert_eq!(concurrency, DEFAULT_DNS_CONCURRENCY),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let (_, job, wave, stage) = parse_dataset_spec("h=my-job/history").unwrap();
+        assert_eq!(job, "my-job");
+        assert_eq!(wave, None);
+        assert_eq!(stage, StudyStage::History);
     }
 }

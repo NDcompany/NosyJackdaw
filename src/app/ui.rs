@@ -655,7 +655,10 @@ impl NosyJackdawApp {
                             };
                             let last_resp = ui.label(last_text);
                             if let Some(ts) = row.last_finished {
-                                last_resp.on_hover_text(format!("Finished at unix {ts}"));
+                                last_resp.on_hover_text(format!(
+                                    "Finished {}",
+                                    crate::wave::utc_datetime(ts)
+                                ));
                             }
 
                             ui.horizontal(|ui| {

@@ -31,9 +31,9 @@ fn cli_queue_units_writes_both_files() {
     assert!(!queue_unit.contains('\r'));
     assert!(!job_unit.contains('\r'));
     assert!(queue_unit.contains(
-        "/usr/bin/nosyjackdaw queue run --jobs-dir /etc/nj/jobs --state-dir /var/lib/nj/state"
+        "/usr/bin/nosyjackdaw queue run --jobs-dir /etc/nj/jobs --state-dir /var/lib/nj/state --data-dir data"
     ));
-    assert!(job_unit.contains("/usr/bin/nosyjackdaw job run %i"));
+    assert!(job_unit.contains("/usr/bin/nosyjackdaw job run --data-dir data /etc/nj/jobs/%i.toml"));
 }
 
 #[test]
