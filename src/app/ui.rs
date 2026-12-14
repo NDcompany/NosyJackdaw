@@ -1491,7 +1491,7 @@ fn folder_row(ui: &mut egui::Ui, label: &str, path: &mut PathBuf) {
     ui.label(label);
     let mut text = path.to_string_lossy().into_owned();
     let changed = ui
-        .add(TextEdit::singleline(&mut text).desired_width(420.0))
+        .add_sized([420.0, 20.0], TextEdit::singleline(&mut text))
         .changed();
     if changed {
         *path = PathBuf::from(text);

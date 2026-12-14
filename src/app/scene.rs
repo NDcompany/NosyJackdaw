@@ -12,6 +12,7 @@
 //!   move:x,y                    scroll:dy                     type:<text>
 //!   key:<Enter|Tab|Escape>      theme:dark|light              wait:<frames>
 //!   until:idle                  shot:<png path>
+//!   bind:<view>=<job id>/<stage>   (adds a dataset to the Query tab)
 
 use super::*;
 use std::collections::VecDeque;
@@ -27,6 +28,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "rules",
     "run",
     "sql",
+    "bind",
     "checks",
     "score",
     "draw",
@@ -214,6 +216,20 @@ impl NosyJackdawApp {
             },
             "sql" => {
                 self.query_sql = arg;
+            }
+            "bind" => {
+                let parsed = arg.split_once('=').and_then(|(view, rest)| {
+                    let (job, stage) = rest.split_once('/')?;
+                    Some((view.trim(), job.trim(), stage.trim()))
+                });
+                match parsed {
+                    Some((view, job, stage)) => self.query_datasets.push(DatasetBinding {
+                        name: view.to_string(),
+                        job: job.to_string(),
+                        stage: stage.to_string(),
+                    }),
+                    None => eprintln!("scene: unknown step {step:?}"),
+                }
             }
             "checks" => {
                 self.hc_checks = arg
