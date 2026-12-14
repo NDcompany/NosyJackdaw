@@ -347,6 +347,21 @@ impl Dataset {
         Ok(Some(summary))
     }
 
+    /// Return `(rows, parts, done)` from `DONE` or part file metadata without reading any rows.
+    pub fn progress(&self) -> Result<(u64, u32, bool), StoreError> {
+        if let Some(summary) = self.summary()? {
+            return Ok((summary.rows, summary.parts, true));
+        }
+        let parts = list_parts(&self.dir)?;
+        let mut rows = 0u64;
+        for (_, path) in &parts {
+            rows += read_part_row_count(path)?;
+        }
+        let count = u32::try_from(parts.len())
+            .map_err(|_| StoreError::Schema("too many part files".to_string()))?;
+        Ok((rows, count, false))
+    }
+
     /// Return the dataset schema.
     pub fn schema(&self) -> &Schema {
         &self.schema

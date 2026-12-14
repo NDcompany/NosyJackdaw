@@ -3,7 +3,7 @@
 #[cfg(feature = "gui")]
 pub mod ui;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,10 +13,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
 use crate::analyze::study::is_kebab_id;
-use crate::job::{Job, ResourceClass, Schedule, ScheduleEvery};
+use crate::classify::{run_classify, run_classify_st, Rules};
+use crate::handcheck::{
+    apply as handcheck_apply, classes_in, draw as handcheck_draw, judged_hosts, listed_sites,
+    score as handcheck_score, ClassScore,
+};
+use crate::job::{Job, ResourceClass, Schedule, ScheduleEvery, Stage};
 use crate::mcp::tools::call_tool;
 use crate::mcp::McpContext;
 use crate::queue::sched::{load_state_file, read_running};
+use crate::store::dataset::{Dataset, Value};
+use crate::wave::{is_wave, stage_dir};
 
 const MAX_CELL_CHARS: usize = 200;
 
@@ -99,6 +106,21 @@ impl AppPaths {
         self.save_to(&dir)
     }
 
+    /// Override configured folders from `NOSYJACKDAW_*_DIR` environment variables when set.
+    pub fn with_env_overrides(mut self) -> Self {
+        let apply = |var: &str, target: &mut PathBuf| {
+            if let Some(val) = env::var_os(var).filter(|v| !v.is_empty()) {
+                *target = PathBuf::from(val);
+            }
+        };
+        apply("NOSYJACKDAW_JOBS_DIR", &mut self.jobs_dir);
+        apply("NOSYJACKDAW_STATE_DIR", &mut self.state_dir);
+        apply("NOSYJACKDAW_DATA_DIR", &mut self.data_dir);
+        apply("NOSYJACKDAW_TEMPLATES_DIR", &mut self.templates_dir);
+        apply("NOSYJACKDAW_REPORTS_DIR", &mut self.reports_dir);
+        self
+    }
+
     /// Convert these paths into an [`McpContext`] for backend tool calls.
     pub fn to_mcp_context(&self) -> McpContext {
         McpContext {
@@ -122,6 +144,15 @@ pub struct RunState {
     pub manual_paused: bool,
 }
 
+/// Gate metadata displayed in the Jobs tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateInfo {
+    /// Gate file path relative to the data directory or absolute.
+    pub file: String,
+    /// Stage name that waits for the gate file.
+    pub before: String,
+}
+
 /// Combined job definition, validation, queue state, and live run status for display.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRow {
@@ -143,6 +174,10 @@ pub struct JobRow {
     pub last_ok: Option<bool>,
     /// Unix timestamp in seconds when the last run finished.
     pub last_finished: Option<u64>,
+    /// Human-gate waiting message from `queue-state.json`, if set.
+    pub waiting: Option<String>,
+    /// Optional human gate configured on the job.
+    pub gate: Option<GateInfo>,
 }
 
 /// Dataset binding passed to [`run_query`].
@@ -209,6 +244,10 @@ pub fn load_rows(paths: &AppPaths) -> Vec<JobRow> {
                 let valid = messages.is_empty();
                 let st = state.get(&job.id);
                 let running = running_map.get(&job.id).cloned();
+                let gate = job.gate.as_ref().map(|g| GateInfo {
+                    file: g.file.clone(),
+                    before: stage_name(g.before).to_string(),
+                });
                 rows.push(JobRow {
                     id: job.id.clone(),
                     question: job.question.clone(),
@@ -219,6 +258,8 @@ pub fn load_rows(paths: &AppPaths) -> Vec<JobRow> {
                     running,
                     last_ok: st.and_then(|s| s.last_ok),
                     last_finished: st.and_then(|s| s.last_finished),
+                    waiting: st.and_then(|s| s.waiting.clone()),
+                    gate,
                 });
             }
             Err(err) => {
@@ -234,6 +275,8 @@ pub fn load_rows(paths: &AppPaths) -> Vec<JobRow> {
                     running,
                     last_ok: st.and_then(|s| s.last_ok),
                     last_finished: st.and_then(|s| s.last_finished),
+                    waiting: st.and_then(|s| s.waiting.clone()),
+                    gate: None,
                 });
             }
         }
@@ -374,6 +417,459 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(keep).collect();
     out.push_str("...");
     out
+}
+
+/// Completion state of a job stage dataset on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageProgress {
+    /// Dataset directory or `schema.json` does not exist yet.
+    Missing,
+    /// Dataset has parts written without a `DONE` marker yet.
+    InProgress,
+    /// Dataset has a `DONE` marker.
+    Done,
+}
+
+/// Metadata summary for one stage of a selected job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StageDetail {
+    /// Stage name (`frame`, `dns`, `tls`, `crawl`, etc.).
+    pub stage: String,
+    /// Dataset directory path inspected.
+    pub path: PathBuf,
+    /// Row count from `DONE` or part metadata.
+    pub rows: Option<u64>,
+    /// Part file count from `DONE` or directory listing.
+    pub parts: Option<u32>,
+    /// Completion state.
+    pub progress: StageProgress,
+}
+
+/// Gate file status for a selected job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateDetail {
+    /// Configured gate file string.
+    pub file: String,
+    /// Whether the gate file currently exists on disk.
+    pub present: bool,
+    /// Stage blocked until the gate file exists.
+    pub before: String,
+}
+
+/// Detailed live status for a selected job in the Jobs tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobDetail {
+    /// Selected job identifier.
+    pub job_id: String,
+    /// Progress of each configured stage.
+    pub stages: Vec<StageDetail>,
+    /// Gate status if the job defines `[gate]`.
+    pub gate: Option<GateDetail>,
+    /// Latest dated wave directory (`YYYY-MM-DD`) if present.
+    pub latest_wave: Option<String>,
+    /// Trailing lines of the job log.
+    pub log_tail: String,
+}
+
+/// Bounded summary of a job's frame dataset for the Frames tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameOverview {
+    /// Total rows streamed from the frame dataset.
+    pub total_rows: u64,
+    /// Whether the `DONE` marker is present.
+    pub done: bool,
+    /// First 200 `(host, label)` rows.
+    pub sample_rows: Vec<(String, String)>,
+    /// Top 50 `(label, count)` pairs sorted by count descending.
+    pub label_counts: Vec<(String, u64)>,
+    /// True if more than 10,000 distinct labels were encountered.
+    pub more_labels: bool,
+}
+
+/// Outcome of scoring hand-check CSVs on the Classify tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandcheckScoreReport {
+    /// Per-class scores.
+    pub scores: Vec<ClassScore>,
+    /// Path of the gate file if all classes passed and `[gate]` is configured.
+    pub gate_written: Option<PathBuf>,
+    /// Whether the job has `[gate]` configured.
+    pub gate_configured: bool,
+}
+
+const FRAME_SAMPLE_LIMIT: usize = 200;
+const FRAME_LABEL_CAP: usize = 10_000;
+const FRAME_TOP_LABELS: usize = 50;
+
+/// Load stage metadata, gate presence, latest wave, and trailing log lines for `job_id`.
+pub fn load_job_detail(paths: &AppPaths, job_id: &str) -> Result<JobDetail, String> {
+    if !is_kebab_id(job_id) {
+        return Err(format!("invalid job id '{job_id}': must be kebab-case"));
+    }
+    let job_path = paths.jobs_dir.join(format!("{job_id}.toml"));
+    let job = Job::load(&job_path).map_err(|err| format!("{}: {err}", job_path.display()))?;
+    let latest_wave = find_latest_wave(&paths.data_dir, &job.id);
+
+    // Dataset folders: the crawl stages write `crawl`; analyze and report are not datasets.
+    let mut names: Vec<&str> = Vec::new();
+    for stage in &job.stages {
+        let name = match stage {
+            Stage::Homepage | Stage::KeyPages => "crawl",
+            Stage::Analyze | Stage::Report => continue,
+            other => stage_name(*other),
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut stages = Vec::with_capacity(names.len() + 2);
+    for name in names.into_iter().chain(["classify", "confirmed"]) {
+        let direct = paths.data_dir.join(&job.id).join(name);
+        let waved = latest_wave.as_ref().filter(|_| name != "frame").map(|w| {
+            paths
+                .data_dir
+                .join(&job.id)
+                .join("waves")
+                .join(w)
+                .join(name)
+        });
+        let ds_dir = match waved {
+            Some(w) if w.join("schema.json").is_file() || !direct.join("schema.json").is_file() => {
+                w
+            }
+            _ => direct,
+        };
+        // classify and confirmed are listed only once they exist.
+        if matches!(name, "classify" | "confirmed") && !ds_dir.join("schema.json").is_file() {
+            continue;
+        }
+
+        let (rows, parts, progress) = if ds_dir.join("schema.json").is_file() {
+            let ds = Dataset::open(&ds_dir).map_err(|err| err.to_string())?;
+            let (r, p, done) = ds.progress().map_err(|err| err.to_string())?;
+            let prog = if done {
+                StageProgress::Done
+            } else {
+                StageProgress::InProgress
+            };
+            (Some(r), Some(p), prog)
+        } else {
+            (None, None, StageProgress::Missing)
+        };
+
+        stages.push(StageDetail {
+            stage: name.to_string(),
+            path: ds_dir,
+            rows,
+            parts,
+            progress,
+        });
+    }
+
+    let gate = job.gate.as_ref().map(|g| GateDetail {
+        file: g.file.clone(),
+        present: paths.data_dir.join(&g.file).is_file(),
+        before: stage_name(g.before).to_string(),
+    });
+    let log_tail = tail(paths, &job.id, 20).unwrap_or_default();
+
+    Ok(JobDetail {
+        job_id: job.id,
+        stages,
+        gate,
+        latest_wave,
+        log_tail,
+    })
+}
+
+/// Stream `<data>/<job>/frame` once to collect row count, done state, 200 sample rows, and top 50 label counts.
+pub fn load_frame_overview(paths: &AppPaths, job_id: &str) -> Result<FrameOverview, String> {
+    if !is_kebab_id(job_id) {
+        return Err(format!("invalid job id '{job_id}': must be kebab-case"));
+    }
+    let frame_dir = paths.data_dir.join(job_id).join("frame");
+    let ds = Dataset::open(&frame_dir).map_err(|err| err.to_string())?;
+    let done = ds.is_done();
+
+    let mut total_rows = 0u64;
+    let mut sample_rows = Vec::new();
+    let mut counts: HashMap<String, u64> = HashMap::new();
+    let mut more_labels = false;
+
+    for row in ds.rows().map_err(|err| err.to_string())? {
+        let row = row.map_err(|err| err.to_string())?;
+        total_rows += 1;
+        let host = match row.first() {
+            Some(Value::Str(h)) => h.clone(),
+            _ => String::new(),
+        };
+        let label = match row.get(1) {
+            Some(Value::Str(l)) => l.clone(),
+            _ => String::new(),
+        };
+        if sample_rows.len() < FRAME_SAMPLE_LIMIT {
+            sample_rows.push((host, label.clone()));
+        }
+        let key = if label.is_empty() {
+            "(unlabelled)".to_string()
+        } else {
+            label
+        };
+        if let Some(c) = counts.get_mut(&key) {
+            *c += 1;
+        } else if counts.len() < FRAME_LABEL_CAP {
+            counts.insert(key, 1);
+        } else {
+            more_labels = true;
+        }
+    }
+
+    let mut label_counts: Vec<(String, u64)> = counts.into_iter().collect();
+    label_counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    label_counts.truncate(FRAME_TOP_LABELS);
+
+    Ok(FrameOverview {
+        total_rows,
+        done,
+        sample_rows,
+        label_counts,
+        more_labels,
+    })
+}
+
+/// Class name and row count pairs, largest first.
+pub type ClassCounts = Vec<(String, u64)>;
+/// Rows, parts and class counts of a finished classify run.
+pub type ClassifyRun = (u64, u32, ClassCounts);
+
+/// Stream confirmed class counts from `<job>/classify`.
+pub fn load_classify_counts(paths: &AppPaths, job_id: &str) -> Result<ClassCounts, String> {
+    if !is_kebab_id(job_id) {
+        return Err(format!("invalid job id '{job_id}': must be kebab-case"));
+    }
+    let classify_dir = resolve_stage_dir(paths, job_id, "classify")?;
+    if !classify_dir.join("schema.json").is_file() {
+        return Ok(Vec::new());
+    }
+    let ds = Dataset::open(&classify_dir).map_err(|err| err.to_string())?;
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for row in ds.rows().map_err(|err| err.to_string())? {
+        let row = row.map_err(|err| err.to_string())?;
+        if let Some(Value::Str(class)) = row.get(2) {
+            *counts.entry(class.clone()).or_default() += 1;
+        }
+    }
+    let mut out: Vec<(String, u64)> = counts.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(out)
+}
+
+/// Run `classify` (or `classify --from-shoutingtoad` when `st_files` is non-empty) and return `(rows, parts, class_counts)`.
+pub fn run_classify_job(
+    paths: &AppPaths,
+    job_id: &str,
+    rules_path: &Path,
+    st_files: &[PathBuf],
+) -> Result<ClassifyRun, String> {
+    let job = load_valid_job(paths, job_id)?;
+    let rules =
+        Rules::load(rules_path).map_err(|err| format!("{}: {err}", rules_path.display()))?;
+    let frame = paths.data_dir.join(&job.id).join("frame");
+    let out = stage_dir(&paths.data_dir, &job, "classify");
+    let summary = if st_files.is_empty() {
+        run_classify(
+            &rules,
+            &frame,
+            &stage_dir(&paths.data_dir, &job, "crawl"),
+            &paths.data_dir.join("html"),
+            &out,
+        )
+    } else {
+        let files: Vec<&Path> = st_files.iter().map(PathBuf::as_path).collect();
+        run_classify_st(&rules, &frame, &files, &out)
+    }
+    .map_err(|err| err.to_string())?;
+    let counts = load_classify_counts(paths, job_id)?;
+    Ok((summary.rows, summary.parts, counts))
+}
+
+/// Draw a hand-check CSV from `<job>/classify`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_handcheck_draw(
+    paths: &AppPaths,
+    job_id: &str,
+    n: usize,
+    seed: u64,
+    exclude_csvs: &[PathBuf],
+    exclude_lists: &[PathBuf],
+    full_classes: &str,
+    out: &Path,
+) -> Result<usize, String> {
+    let job = load_valid_job(paths, job_id)?;
+    let files: Vec<&Path> = exclude_csvs.iter().map(PathBuf::as_path).collect();
+    let lists: Vec<&Path> = exclude_lists.iter().map(PathBuf::as_path).collect();
+    let full: HashSet<String> = full_classes
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut judged = judged_hosts(&files)?;
+    judged.extend(listed_sites(&lists)?);
+    handcheck_draw(
+        &stage_dir(&paths.data_dir, &job, "classify"),
+        n,
+        seed,
+        &judged,
+        &full,
+        out,
+    )
+}
+
+/// Score hand-check CSVs against `<job>/classify` and write the job's gate file when all classes pass.
+pub fn run_handcheck_score(
+    paths: &AppPaths,
+    job_id: &str,
+    checks: &[PathBuf],
+    pass: usize,
+    of: usize,
+) -> Result<HandcheckScoreReport, String> {
+    let job = load_valid_job(paths, job_id)?;
+    let files: Vec<&Path> = checks.iter().map(PathBuf::as_path).collect();
+    let classes = classes_in(&stage_dir(&paths.data_dir, &job, "classify"))?;
+    let scores = handcheck_score(&classes, &files, pass, of)?;
+
+    let mut summary = String::new();
+    for s in &scores {
+        let verdict = if s.passed() {
+            "pass"
+        } else if s.judged < s.drawn || s.drawn == 0 {
+            "open"
+        } else {
+            "FAIL"
+        };
+        summary += &format!(
+            "{}\t{}/{} judged\t{} correct (need {})\t{verdict}\n",
+            s.class, s.judged, s.drawn, s.correct, s.needed
+        );
+    }
+
+    let open = scores.iter().filter(|s| !s.passed()).count();
+    let gate_written = if open == 0 {
+        if let Some(gate) = &job.gate {
+            let file = paths.data_dir.join(&gate.file);
+            if let Some(parent) = file.parent() {
+                fs::create_dir_all(parent).map_err(|err| format!("{}: {err}", parent.display()))?;
+            }
+            fs::write(&file, &summary).map_err(|err| format!("{}: {err}", file.display()))?;
+            Some(file)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(HandcheckScoreReport {
+        scores,
+        gate_written,
+        gate_configured: job.gate.is_some(),
+    })
+}
+
+/// Apply hand-check verdicts to `<job>/classify` and write `<job>/confirmed`.
+pub fn run_handcheck_apply(
+    paths: &AppPaths,
+    job_id: &str,
+    verdicts: &[PathBuf],
+) -> Result<(u64, u64), String> {
+    let job = load_valid_job(paths, job_id)?;
+    let files: Vec<&Path> = verdicts.iter().map(PathBuf::as_path).collect();
+    handcheck_apply(
+        &stage_dir(&paths.data_dir, &job, "classify"),
+        &files,
+        &stage_dir(&paths.data_dir, &job, "confirmed"),
+    )
+}
+
+/// Return available dataset stages for the Query tab binding dropdown.
+pub fn available_query_stages(paths: &AppPaths, job_id: &str, current: &str) -> Vec<String> {
+    let mut stages = vec![
+        "frame".to_string(),
+        "dns".to_string(),
+        "tls".to_string(),
+        "crawl".to_string(),
+    ];
+    for extra in ["classify", "confirmed"] {
+        if current == extra || stage_exists(paths, job_id, extra) {
+            stages.push(extra.to_string());
+        }
+    }
+    stages
+}
+
+fn stage_exists(paths: &AppPaths, job_id: &str, stage: &str) -> bool {
+    if !is_kebab_id(job_id) {
+        return false;
+    }
+    if paths.data_dir.join(job_id).join(stage).is_dir() {
+        return true;
+    }
+    if let Some(wave) = find_latest_wave(&paths.data_dir, job_id) {
+        return paths
+            .data_dir
+            .join(job_id)
+            .join("waves")
+            .join(wave)
+            .join(stage)
+            .is_dir();
+    }
+    false
+}
+
+fn load_valid_job(paths: &AppPaths, job_id: &str) -> Result<Job, String> {
+    if !is_kebab_id(job_id) {
+        return Err(format!("invalid job id '{job_id}': must be kebab-case"));
+    }
+    let job_path = paths.jobs_dir.join(format!("{job_id}.toml"));
+    let job = Job::load(&job_path).map_err(|err| format!("{}: {err}", job_path.display()))?;
+    let errs = job.validate();
+    if !errs.is_empty() {
+        return Err(format!("invalid job '{job_id}': {}", errs.join("; ")));
+    }
+    Ok(job)
+}
+
+fn resolve_stage_dir(paths: &AppPaths, job_id: &str, stage: &str) -> Result<PathBuf, String> {
+    let job_path = paths.jobs_dir.join(format!("{job_id}.toml"));
+    if let Ok(job) = Job::load(&job_path) {
+        return Ok(stage_dir(&paths.data_dir, &job, stage));
+    }
+    Ok(paths.data_dir.join(job_id).join(stage))
+}
+
+fn find_latest_wave(data_dir: &Path, job_id: &str) -> Option<String> {
+    let waves_dir = data_dir.join(job_id).join("waves");
+    let entries = fs::read_dir(waves_dir).ok()?;
+    entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|name| is_wave(name))
+        .max()
+}
+
+fn stage_name(stage: Stage) -> &'static str {
+    match stage {
+        Stage::Frame => "frame",
+        Stage::Homepage => "homepage",
+        Stage::KeyPages => "key_pages",
+        Stage::Dns => "dns",
+        Stage::Tls => "tls",
+        Stage::History => "history",
+        Stage::Analyze => "analyze",
+        Stage::Report => "report",
+    }
 }
 
 fn call_mcp(paths: &AppPaths, name: &str, args: JsonValue) -> Result<JsonValue, String> {
@@ -765,5 +1261,139 @@ formats = ["parquet"]
         let formatted = format_cell(&JsonValue::String(over_200));
         assert_eq!(formatted.chars().count(), 200);
         assert!(formatted.ends_with("..."));
+    }
+
+    #[test]
+    fn load_job_detail_reads_stage_metadata_gate_wave_and_log() {
+        let dir = TempDir::new().unwrap();
+        let paths = temp_paths(dir.path());
+        let hosts = dir.path().join("hosts.txt");
+        fs::write(&hosts, "example.com\n").unwrap();
+
+        let job_toml = format!(
+            r#"id = "wave-study"
+owner = "N&D Co."
+question = "Wave check?"
+resource_class = "light"
+uses_common_crawl = false
+retention_days = 30
+stages = ["frame", "dns"]
+checks = ["spf"]
+
+[frame]
+source = "file"
+path = "{}"
+
+[schedule]
+every = "weekly"
+
+[output]
+dir = "results/wave-study"
+formats = ["parquet"]
+
+[gate]
+file = "wave-study/gate.ok"
+before = "dns"
+"#,
+            hosts.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(paths.jobs_dir.join("wave-study.toml"), job_toml).unwrap();
+
+        let frame_dir = paths.data_dir.join("wave-study").join("frame");
+        write_dns_dataset(&frame_dir, &[("a.example", 1), ("b.example", 2)]);
+
+        let wave_dns = paths
+            .data_dir
+            .join("wave-study")
+            .join("waves")
+            .join("2026-12-14")
+            .join("dns");
+        let schema = Schema {
+            columns: vec![Column {
+                name: "host".to_string(),
+                ty: ColType::Str,
+                nullable: false,
+            }],
+        };
+        let mut writer =
+            DatasetWriter::create(&wave_dns, schema, WriterOptions::default()).unwrap();
+        writer
+            .append(vec![Value::Str("a.example".to_string())])
+            .unwrap();
+        writer.sync_closed().unwrap();
+        // Leave in progress (do not call finish).
+
+        fs::create_dir_all(paths.state_dir.join("logs")).unwrap();
+        fs::write(
+            paths.state_dir.join("logs").join("wave-study.log"),
+            "line1\nline2\n",
+        )
+        .unwrap();
+
+        let detail = load_job_detail(&paths, "wave-study").unwrap();
+        assert_eq!(detail.latest_wave.as_deref(), Some("2026-12-14"));
+        assert_eq!(detail.stages.len(), 2);
+        assert_eq!(detail.stages[0].progress, StageProgress::Done);
+        assert_eq!(detail.stages[0].rows, Some(2));
+        assert_eq!(detail.stages[1].progress, StageProgress::InProgress);
+        assert_eq!(detail.stages[1].rows, Some(1));
+        assert_eq!(
+            detail.gate,
+            Some(GateDetail {
+                file: "wave-study/gate.ok".to_string(),
+                present: false,
+                before: "dns".to_string(),
+            })
+        );
+        assert!(detail.log_tail.contains("line2"));
+
+        fs::create_dir_all(paths.data_dir.join("wave-study")).unwrap();
+        fs::write(paths.data_dir.join("wave-study").join("gate.ok"), "ok").unwrap();
+        let detail_open = load_job_detail(&paths, "wave-study").unwrap();
+        assert!(detail_open.gate.unwrap().present);
+    }
+
+    #[test]
+    fn load_frame_overview_caps_rows_and_distinct_labels() {
+        let dir = TempDir::new().unwrap();
+        let paths = temp_paths(dir.path());
+        let frame_dir = paths.data_dir.join("big-frame").join("frame");
+        let schema = crate::frame::frame_schema();
+        let mut writer =
+            DatasetWriter::create(&frame_dir, schema, WriterOptions::default()).unwrap();
+        for i in 0..10_050 {
+            writer
+                .append(vec![
+                    Value::Str(format!("h{i}.example")),
+                    Value::Str(format!("lbl-{i}")),
+                    Value::Str("test".to_string()),
+                ])
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let overview = load_frame_overview(&paths, "big-frame").unwrap();
+        assert!(overview.done);
+        assert_eq!(overview.total_rows, 10_050);
+        assert_eq!(overview.sample_rows.len(), 200);
+        assert_eq!(overview.label_counts.len(), 50);
+        assert!(overview.more_labels);
+    }
+
+    #[test]
+    fn available_query_stages_includes_classify_and_confirmed_when_present() {
+        let dir = TempDir::new().unwrap();
+        let paths = temp_paths(dir.path());
+        assert_eq!(
+            available_query_stages(&paths, "study-one", "dns"),
+            vec!["frame", "dns", "tls", "crawl"]
+        );
+
+        fs::create_dir_all(paths.data_dir.join("study-one").join("classify")).unwrap();
+        fs::create_dir_all(paths.data_dir.join("study-one").join("confirmed")).unwrap();
+        assert_eq!(
+            available_query_stages(&paths, "study-one", "dns"),
+            vec!["frame", "dns", "tls", "crawl", "classify", "confirmed"]
+        );
     }
 }

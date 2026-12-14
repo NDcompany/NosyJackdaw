@@ -145,7 +145,7 @@ pub fn draw(
 }
 
 /// One class's hand-check result.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassScore {
     /// Class id.
     pub class: String,
