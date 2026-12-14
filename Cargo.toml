@@ -47,6 +47,7 @@ webpki-roots = "1"
 x509-parser = "0.18"
 duckdb = { version = "1.20001", features = ["bundled"] }
 tiny_http = "0.12"
+ureq = "3"
 eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 rfd = { version = "0.15", optional = true }

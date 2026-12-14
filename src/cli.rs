@@ -22,7 +22,7 @@ use crate::frame::{build_frame_source, write_frame};
 use crate::history::validate_year_range;
 #[cfg(feature = "shouting-toad")]
 use crate::history::{run_history, HistoryError};
-use crate::job::{Job, Stage};
+use crate::job::{FrameSource, Job, Stage};
 use crate::mcp::transport::{serve_http, serve_stdio, DEFAULT_HTTP_ADDR};
 use crate::mcp::McpContext;
 use crate::queue::sched::{apply_controls, load_state_file, read_running, Limits, Scheduler};
@@ -1206,9 +1206,24 @@ fn frame_build(
         }
     };
 
+    let skipped_path = data_dir.join(&job.id).join("osm-skipped.txt");
+    let skipped_before = if job.frame.source == FrameSource::Osm {
+        count_lines(&skipped_path)
+    } else {
+        0
+    };
+
     match write_frame(iter, &frame_dir, source_name) {
         Ok(summary) => {
-            println!("rows={} parts={}", summary.rows, summary.parts);
+            if job.frame.source == FrameSource::Osm {
+                let skipped_now = count_lines(&skipped_path).saturating_sub(skipped_before);
+                println!(
+                    "rows={} parts={} osm_skipped={skipped_now}",
+                    summary.rows, summary.parts
+                );
+            } else {
+                println!("rows={} parts={}", summary.rows, summary.parts);
+            }
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -1216,6 +1231,12 @@ fn frame_build(
             ExitCode::FAILURE
         }
     }
+}
+
+fn count_lines(path: &Path) -> usize {
+    fs::read_to_string(path)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
 }
 
 fn frame_preview(

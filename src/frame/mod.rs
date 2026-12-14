@@ -8,7 +8,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use self::classify::Rules;
-use self::sources::{common_crawl_source, file_source, past_results_source, FrameIter};
+use self::sources::{common_crawl_source, file_source, osm_source, past_results_source, FrameIter};
 use crate::job::{FrameSource, Job};
 use crate::store::dataset::{
     ColType, Column, DatasetSummary, DatasetWriter, Schema, Value, WriterOptions,
@@ -213,6 +213,29 @@ pub fn build_frame_source(
             let rules = Rules::load(rules_path)?;
             let iter = common_crawl_source(graph, rules, job.frame.limit, sample)?;
             Ok((iter, "common_crawl"))
+        }
+        FrameSource::Osm => {
+            let areas = job
+                .frame
+                .areas
+                .clone()
+                .ok_or_else(|| FrameError::Input("missing frame.areas".to_string()))?;
+            let select = job
+                .frame
+                .select
+                .clone()
+                .ok_or_else(|| FrameError::Input("missing frame.select".to_string()))?;
+            let job_dir = data_dir.join(&job.id);
+            let iter = osm_source(
+                &job_dir,
+                areas,
+                select,
+                job.frame.endpoints.clone(),
+                job.frame.min_interval_secs,
+                job.frame.max_split_depth,
+                job.frame.limit,
+            )?;
+            Ok((iter, "osm"))
         }
     }
 }

@@ -662,6 +662,11 @@ mod tests {
                 path: Some("domains.txt".to_string()),
                 job: None,
                 rules: None,
+                areas: None,
+                select: None,
+                endpoints: None,
+                min_interval_secs: None,
+                max_split_depth: None,
                 limit: None,
             },
             schedule: Schedule {

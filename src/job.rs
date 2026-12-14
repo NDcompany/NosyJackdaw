@@ -94,6 +94,16 @@ pub struct Frame {
     pub job: Option<String>,
     /// Path to Common Crawl selection rules when `source = "common_crawl"`.
     pub rules: Option<String>,
+    /// OSM boundary area filters (`key=value`) when `source = "osm"`.
+    pub areas: Option<Vec<String>>,
+    /// Overpass QL selection statement containing `(area.a)` when `source = "osm"`.
+    pub select: Option<String>,
+    /// Optional Overpass API endpoint URLs when `source = "osm"`.
+    pub endpoints: Option<Vec<String>>,
+    /// Minimum interval in seconds between Overpass requests when `source = "osm"`.
+    pub min_interval_secs: Option<u64>,
+    /// Maximum quadtree split depth when an Overpass area query times out.
+    pub max_split_depth: Option<u32>,
     /// Optional maximum number of targets to include.
     pub limit: Option<u64>,
 }
@@ -108,6 +118,8 @@ pub enum FrameSource {
     PastResults,
     /// Select domains from Common Crawl using rules.
     CommonCrawl,
+    /// Query OpenStreetMap via Overpass API.
+    Osm,
 }
 
 /// Schedule configuration for a job.
@@ -312,6 +324,7 @@ impl Job {
                         "frame.rules must be absent when frame.source = \"file\"".to_string(),
                     );
                 }
+                self.reject_osm_fields("file", errors);
             }
             FrameSource::PastResults => {
                 match self.frame.job.as_deref() {
@@ -335,6 +348,7 @@ impl Job {
                             .to_string(),
                     );
                 }
+                self.reject_osm_fields("past_results", errors);
             }
             FrameSource::CommonCrawl => {
                 if self
@@ -358,6 +372,7 @@ impl Job {
                         "frame.job must be absent when frame.source = \"common_crawl\"".to_string(),
                     );
                 }
+                self.reject_osm_fields("common_crawl", errors);
                 if !self.uses_common_crawl {
                     errors.push(
                         "frame.source = \"common_crawl\" requires uses_common_crawl = true"
@@ -365,10 +380,89 @@ impl Job {
                     );
                 }
             }
+            FrameSource::Osm => {
+                match self.frame.areas.as_deref() {
+                    None | Some([]) => errors.push(
+                        "frame.areas is required and must be non-empty when frame.source = \"osm\""
+                            .to_string(),
+                    ),
+                    Some(areas) => {
+                        for area in areas {
+                            let valid = area
+                                .split_once('=')
+                                .is_some_and(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty());
+                            if !valid {
+                                errors.push(format!(
+                                    "frame.areas entry '{area}' must be a non-empty key=value"
+                                ));
+                            }
+                        }
+                    }
+                }
+                match self.frame.select.as_deref() {
+                    None => errors
+                        .push("frame.select is required when frame.source = \"osm\"".to_string()),
+                    Some(sel) if sel.trim().is_empty() => errors.push(
+                        "frame.select must not be empty when frame.source = \"osm\"".to_string(),
+                    ),
+                    Some(sel) if !sel.contains("(area.a)") => errors.push(
+                        "frame.select must contain \"(area.a)\" when frame.source = \"osm\""
+                            .to_string(),
+                    ),
+                    Some(_) => {}
+                }
+                if let Some(endpoints) = self.frame.endpoints.as_deref() {
+                    if endpoints.is_empty() || endpoints.iter().any(|e| e.trim().is_empty()) {
+                        errors.push(
+                            "frame.endpoints must be non-empty and contain non-empty URLs"
+                                .to_string(),
+                        );
+                    }
+                }
+                if self.frame.path.is_some() {
+                    errors
+                        .push("frame.path must be absent when frame.source = \"osm\"".to_string());
+                }
+                if self.frame.job.is_some() {
+                    errors.push("frame.job must be absent when frame.source = \"osm\"".to_string());
+                }
+                if self.frame.rules.is_some() {
+                    errors
+                        .push("frame.rules must be absent when frame.source = \"osm\"".to_string());
+                }
+            }
         }
 
         if self.frame.limit == Some(0) {
             errors.push("frame.limit must be greater than 0".to_string());
+        }
+    }
+
+    fn reject_osm_fields(&self, source_name: &str, errors: &mut Vec<String>) {
+        if self.frame.areas.is_some() {
+            errors.push(format!(
+                "frame.areas must be absent when frame.source = \"{source_name}\""
+            ));
+        }
+        if self.frame.select.is_some() {
+            errors.push(format!(
+                "frame.select must be absent when frame.source = \"{source_name}\""
+            ));
+        }
+        if self.frame.endpoints.is_some() {
+            errors.push(format!(
+                "frame.endpoints must be absent when frame.source = \"{source_name}\""
+            ));
+        }
+        if self.frame.min_interval_secs.is_some() {
+            errors.push(format!(
+                "frame.min_interval_secs must be absent when frame.source = \"{source_name}\""
+            ));
+        }
+        if self.frame.max_split_depth.is_some() {
+            errors.push(format!(
+                "frame.max_split_depth must be absent when frame.source = \"{source_name}\""
+            ));
         }
     }
 
@@ -504,5 +598,59 @@ mod tests {
         assert!(!is_valid_date("2027/03/01"));
         assert!(!is_valid_date("+027-03-01"));
         assert!(!is_valid_date("２０２７-０３-０１"));
+    }
+
+    #[test]
+    fn osm_frame_validation() {
+        let base_toml = r#"
+id = "osm-test"
+owner = "tester"
+question = "Which shops exist?"
+resource_class = "light"
+uses_common_crawl = false
+retention_days = 30
+stages = ["frame"]
+checks = ["ok"]
+
+[schedule]
+every = "manual"
+
+[output]
+dir = "out"
+formats = ["parquet"]
+"#;
+
+        let valid = format!(
+            "{base_toml}\n[frame]\nsource = \"osm\"\nareas = [\"ISO3166-1=GB\"]\nselect = 'nwr(area.a)[\"shop\"=\"cbd\"]'\n"
+        );
+        let job = Job::from_toml(&valid).expect("valid osm toml");
+        assert!(job.validate().is_empty(), "{:?}", job.validate());
+
+        let missing_select =
+            format!("{base_toml}\n[frame]\nsource = \"osm\"\nareas = [\"ISO3166-1=GB\"]\n");
+        let job = Job::from_toml(&missing_select).expect("parse missing select");
+        let errs = job.validate();
+        assert!(
+            errs.iter().any(|e| e.contains("frame.select is required")),
+            "{errs:?}"
+        );
+
+        let bad_select = format!(
+            "{base_toml}\n[frame]\nsource = \"osm\"\nareas = [\"ISO3166-1=GB\"]\nselect = 'nwr[\"shop\"=\"cbd\"]'\n"
+        );
+        let job = Job::from_toml(&bad_select).expect("parse bad select");
+        let errs = job.validate();
+        assert!(errs.iter().any(|e| e.contains("(area.a)")), "{errs:?}");
+
+        let areas_on_file = format!(
+            "{base_toml}\n[frame]\nsource = \"file\"\npath = \"domains.txt\"\nareas = [\"ISO3166-1=GB\"]\n"
+        );
+        let job = Job::from_toml(&areas_on_file).expect("parse areas on file");
+        let errs = job.validate();
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("frame.areas must be absent")),
+            "{errs:?}"
+        );
     }
 }
