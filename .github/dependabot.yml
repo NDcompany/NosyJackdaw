@@ -1,0 +1,10 @@
+version: 2
+updates:
+  # Actions are pinned to exact commits; this proposes the updates, all in one pull request.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      actions:
+        patterns: ["*"]
