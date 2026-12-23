@@ -1424,7 +1424,7 @@ mod tests {
                 "heavy-a",
                 ResourceClass::Heavy,
                 false,
-                ScheduleEvery::Daily,
+                ScheduleEvery::Weekly,
                 None,
             ),
             make_job(
