@@ -1,6 +1,6 @@
 [package]
 name = "nosyjackdaw"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.90"
 description = "A research engine that turns website studies into unattended jobs: collect once, answer many questions later."
