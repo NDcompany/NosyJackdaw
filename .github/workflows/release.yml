@@ -33,7 +33,7 @@ jobs:
       - name: The tag matches the version in Cargo.toml
         if: startsWith(github.ref, 'refs/tags/')
         shell: bash
-        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+        run: tr -d '\r' < Cargo.toml | grep -x "version = \"${GITHUB_REF_NAME#v}\""
       - name: Build
         run: cargo build --release --locked --features gui
       - name: Smoke test
@@ -85,8 +85,8 @@ jobs:
         run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
       - name: Release notes, from CHANGELOG.md
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          awk -v v="## $version" 'index($0, v) == 1 {f=1; next} /^## /{f=0} f' CHANGELOG.md > notes.md
+          version=$(tr -d '\r' < Cargo.toml | sed -n 's/^version = "\(.*\)"/\1/p' | head -1)
+          awk -v v="## $version" 'index($0, v) == 1 {f=1; next} /^## /{f=0} f' <(tr -d '\r' < CHANGELOG.md) > notes.md
           grep -q . notes.md
           cat notes.md
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
