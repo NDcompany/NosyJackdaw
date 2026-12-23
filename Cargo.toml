@@ -45,7 +45,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 x509-parser = "0.18"
-duckdb = { version = "1.20001", features = ["bundled"] }
+duckdb = { version = "1.20001", features = ["bundled", "parquet"] }
 tiny_http = "0.12"
 ureq = "3"
 eframe = { version = "0.31", optional = true, default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }

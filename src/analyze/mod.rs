@@ -162,8 +162,9 @@ impl Analyzer {
 
         let conn = Connection::open_in_memory()?;
         let escaped_spill = escape_sql_path(&spill_dir);
+        // Parquet support is compiled in; DuckDB must never download or load extensions.
         let setup_sql = format!(
-            "SET memory_limit = '{}';\nSET threads = {};\nSET temp_directory = '{}';",
+            "SET autoinstall_known_extensions = false;\nSET autoload_known_extensions = false;\nSET memory_limit = '{}';\nSET threads = {};\nSET temp_directory = '{}';",
             opts.memory_limit, opts.threads, escaped_spill
         );
         conn.execute_batch(&setup_sql)?;
