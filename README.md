@@ -6,7 +6,7 @@ A free, open-source (AGPL-3.0) engine for studying thousands of websites at once
 
 It is built by N&D Co. and is the sister tool of [ShoutingToad](https://github.com/NDcompany/ShoutingToad), our open-source SEO spider, which it uses as its crawler.
 
-**Status: early development.** Version 0.1.0 is the first release: [download it](https://github.com/NDcompany/NosyJackdaw/releases/latest) for Windows or Linux, or build it from source (below). Expect the job format and CLI to change before 1.0.
+**Status: early development.** [Download the latest version](https://github.com/NDcompany/NosyJackdaw/releases/latest) for Windows or Linux, or build it from source (below). Expect the job format and CLI to change before 1.0.
 
 **User guide:** the [NosyJackdaw wiki](https://github.com/NDcompany/NosyJackdaw/wiki) covers installation, a quick start, every stage, the queue, the desktop app and the MCP server.
 
