@@ -18,7 +18,7 @@ It is built by N&D Co. and is the sister tool of [ShoutingToad](https://github.c
 | `dns` | SPF, DMARC, MX, NS and A records, with a concurrency limit, a rate limit and a cache |
 | `tls` | Certificate issuer, validity dates, names and protocol, one handshake per host |
 | `crawl` | Homepages and key inner pages, through ShoutingToad, HTML kept in a compressed store |
-| `history` | Past captures of each site from the Wayback Machine, through ShoutingToad (experimental: not yet tested against the live archive) |
+| `history` | Past captures of each site from the Wayback Machine, through ShoutingToad (needs ShoutingToad 1.3.0 or newer) |
 | `classify` | Each stored homepage sorted into a class by regex rules (`page`, `not`, `need`, `common_not`, sibling classes tried first, parked and for-sale pages caught from their text), re-run after every rule fix with no re-crawl. It also reads ShoutingToad crawl files directly (`--from-shoutingtoad`) |
 
 Then:
