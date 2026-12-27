@@ -96,6 +96,14 @@ What our hand-written study scripts ran into on a 7.6 GB research machine, and w
 - Overpass refuses or times out on large areas. The OpenStreetMap frame source splits an area into quarters until each answers, waits and retries on network errors, and lists what it had to skip.
 - The industries study's rules now ship as an example job (`examples/industries/`). Run over the study's own ShoutingToad crawl files, `classify run` gives the same class for every one of 14,978 homepages as the study's Python script, and `handcheck score` gives the same per-class counts on its judged CSVs.
 
+## Contributing
+
+Job templates, bug reports, testing, documentation and code are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) shows how to start, and the [good first issues](https://github.com/NDcompany/NosyJackdaw/contribute) say where to begin and how to test.
+
+## Contributors
+
+People who have helped, listed with their permission. The list starts empty: [be the first](CONTRIBUTING.md).
+
 ## Licence
 
 AGPL-3.0-or-later. See [LICENSE](LICENSE).

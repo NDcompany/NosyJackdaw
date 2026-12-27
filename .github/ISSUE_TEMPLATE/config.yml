@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security problem
+    url: https://github.com/NDcompany/NosyJackdaw/blob/main/SECURITY.md
+    about: Please report it by email, not in a public issue.
+  - name: User guide
+    url: https://github.com/NDcompany/NosyJackdaw/wiki
+    about: Installation, a quick start, every stage, the queue, the desktop app and the MCP server.
